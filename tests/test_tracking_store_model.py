@@ -84,6 +84,8 @@ def test_promotion_rule(monkeypatch):
     assert model._should_promote("x", {"auc": 0.552, "features": ["a"]})[0]
     assert model._should_promote("x", {"auc": 0.546, "features": ["a"]})[0]     # within tolerance
     assert not model._should_promote("x", {"auc": 0.53, "features": ["a"]})[0]
-    assert model._should_promote("x", {"auc": 0.50, "features": ["b"]})[0]      # features changed
+    assert not model._should_promote("x", {"auc": 0.50, "features": ["b"]})[0]  # new features, but worse
+    ok, why = model._should_promote("x", {"auc": 0.56, "features": ["b"]})
+    assert ok and "new feature set" in why                                        # new features and as good
     cur["metrics"]["eval_method"] = "old"
     assert model._should_promote("x", {"auc": 0.50, "features": ["a"]})[0]     # old method: always replace

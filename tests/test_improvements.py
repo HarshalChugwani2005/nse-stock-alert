@@ -228,3 +228,30 @@ def test_save_config_keeps_comments_and_quotes(tmp_path, monkeypatch):
     back = yaml.safe_load(text)
     assert back["watchlist"] == ["A.NS", "B.NS"] and back["reports"]["brief_at"] == "16:05"
     assert back["reports"]["eod_at"] == "15:35" and "bot_token" not in back["telegram"]
+
+
+def test_refusal_pauses_all_requests_then_recovers(monkeypatch):
+    clock = {"t": 5000.0}
+    monkeypatch.setattr(upstox.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(upstox.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    monkeypatch.setattr(upstox, "_RL_TIMES", [])
+    monkeypatch.setattr(upstox, "_BLOCK", {"public": {"until": 0.0, "backoff": 0.0},
+                                           "auth": {"until": 0.0, "backoff": 0.0}})
+    answers = [429, 429, 200]
+
+    class R:
+        def __init__(self, code):
+            self.status_code, self.headers, self.text = code, {}, "slow down"
+
+        def json(self):
+            return {"status": "success", "data": {"candles": []}}
+    c = upstox.Upstox()
+    c.s.get = lambda url, params=None, timeout=None: R(answers.pop(0))
+    start = clock["t"]
+    assert c._get("/x")["status"] == "success"
+    assert clock["t"] - start >= 5 + 10                      # paused 5 s, then 10 s (doubling)
+    assert upstox._BLOCK["public"]["backoff"] == 0.0          # reset after the success
+    assert upstox._BLOCK["auth"]["until"] == 0.0              # logged-in requests were never paused
+    c.s.get = lambda url, params=None, timeout=None: R(500)
+    with pytest.raises(RuntimeError, match="last: HTTP 500"):
+        c._get("/y", attempts=2)

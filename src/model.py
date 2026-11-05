@@ -158,17 +158,18 @@ def _should_promote(name: str, new: dict) -> tuple[bool, str]:
     old = cur["metrics"]
     if old.get("eval_method") != EVAL_METHOD:
         return True, "current model was evaluated with an older method"
-    if set(cur.get("features", [])) != set(new.get("features", [])):
-        return True, "feature set changed"
+    changed = set(cur.get("features", [])) != set(new.get("features", []))
+    # A new feature set is NOT a reason to accept a worse model: it is held to the same bar.
     # Compared on the watchlist stocks when available: a model trained on 200 stocks must beat
     # the current one on the stocks you actually trade, not on an easier/different test set.
     new_auc, old_auc = edge_auc(new), edge_auc(old)
     where = " on your watchlist stocks" if new.get("auc_watchlist") is not None else ""
     if new_auc is None or np.isnan(new_auc):
         return False, "new AUC undefined"
+    note = " (new feature set)" if changed else ""
     if new_auc >= old_auc - PROMOTE_TOLERANCE:
-        return True, f"AUC{where} {new_auc:.4f} vs current {old_auc:.4f}"
-    return False, f"AUC{where} {new_auc:.4f} is worse than current {old_auc:.4f}"
+        return True, f"AUC{where} {new_auc:.4f} vs current {old_auc:.4f}{note}"
+    return False, f"AUC{where} {new_auc:.4f} is worse than current {old_auc:.4f}{note}"
 
 
 def train(name: str, data: pd.DataFrame, feats: list[str], ret_col: str, focus: list[str] | None = None) -> dict:

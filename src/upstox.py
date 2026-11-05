@@ -55,11 +55,47 @@ MIN_GAP_S = 0.02        # minimum spacing between any two requests
 
 # Upstox's published limits are 50/s, 500/min and 2000/30 min. Live work may use nearly all of
 # it; background work (training backfills) stops earlier so live scans always have headroom.
+# The no-login candle endpoints refuse bursts well below the published numbers, so background
+# work goes slower still, and any refusal pauses everyone (see _note_refusal).
 RATE_LIMITS = {"live": ((1.0, 40), (60.0, 450), (1800.0, 1850)),
-               "background": ((1.0, 25), (60.0, 300), (1800.0, 1300))}
+               "background": ((1.0, 8), (60.0, 240), (1800.0, 1300))}
 _RL_LOCK = threading.Lock()
 _RL_TIMES: list[float] = []
 _PRIORITY = threading.local()
+# After a 429/5xx all requests of the same kind ("public" = no login, "auth") wait until "until";
+# the pause doubles on repeated refusals (max 2 min) and resets after a success.
+_BLOCK = {"public": {"until": 0.0, "backoff": 0.0}, "auth": {"until": 0.0, "backoff": 0.0}}
+MAX_BACKOFF_S = 120.0
+
+
+def _note_refusal(kind: str, status: int, retry_after: str | None = None):
+    with _RL_LOCK:
+        b = _BLOCK[kind]
+        b["backoff"] = min(max(b["backoff"] * 2, 5.0), MAX_BACKOFF_S)
+        try:
+            pause = max(float(retry_after), b["backoff"]) if retry_after else b["backoff"]
+        except ValueError:
+            pause = b["backoff"]
+        until = time.time() + pause
+        if until > b["until"]:
+            b["until"] = until
+            log.warning("Upstox refused a request (%s, %s): pausing %s requests for %.0f s",
+                        status, kind, kind, pause)
+
+
+def _note_success(kind: str):
+    b = _BLOCK[kind]
+    if b["backoff"]:
+        with _RL_LOCK:
+            b["backoff"] = 0.0
+
+
+def _wait_if_blocked(kind: str):
+    while True:
+        wait = _BLOCK[kind]["until"] - time.time()
+        if wait <= 0:
+            return
+        time.sleep(min(wait, 5.0))
 
 
 @contextlib.contextmanager
@@ -354,8 +390,13 @@ class Upstox:
         self._lock = threading.Lock()
         self._hist: dict[tuple, pd.DataFrame] = {}   # (ticker, minutes, day) -> prior-days bars
 
-    def _get(self, path: str, params: dict | None = None, attempts: int = 3) -> dict:
+    def _get(self, path: str, params: dict | None = None, attempts: int | None = None) -> dict:
+        kind = "auth" if "Authorization" in self.s.headers else "public"
+        if attempts is None:  # background downloads can afford to wait out a refusal
+            attempts = 8 if getattr(_PRIORITY, "level", "live") == "background" else 3
+        last = "no answer"
         for attempt in range(attempts):
+            _wait_if_blocked(kind)
             _throttle()
             try:
                 r = self.s.get(f"{API}{path}", params=params, timeout=15)
@@ -370,13 +411,18 @@ class Upstox:
                     clear_token()
                 raise UpstoxAuthError("Upstox token expired or revoked – log in again.")
             if r.status_code == 429 or r.status_code >= 500:
-                time.sleep(1 + 2 * attempt)
+                last = f"HTTP {r.status_code}: {r.text[:120]}"
+                _note_refusal(kind, r.status_code, r.headers.get("Retry-After"))
                 continue
-            body = r.json()
+            try:
+                body = r.json()
+            except ValueError:
+                body = {"raw": r.text[:200]}
             if r.status_code != 200 or body.get("status") != "success":
                 raise RuntimeError(f"Upstox {path} -> {r.status_code}: {str(body)[:200]}")
+            _note_success(kind)
             return body
-        raise RuntimeError(f"Upstox {path}: gave up after {attempts} attempts")
+        raise RuntimeError(f"Upstox {path}: gave up after {attempts} attempts (last: {last})")
 
     # -- live prices
     def ltp(self, tickers: list[str]) -> dict[str, dict]:

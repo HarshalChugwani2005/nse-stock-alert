@@ -81,7 +81,7 @@ def test_full_session(sandbox, monkeypatch):
     # 2. the bar scan now covers the promoted stock; the snapshot marks it
     eng.fast_tick(client)
     state = eng.tick()
-    assert fetched[-1] == ["TCS.NS", "HOT.NS"] and state["HOT.NS"]["promoted"] is True
+    assert fetched[-1] == ["TCS.NS", "HOT.NS", "^NSEI"] and state["HOT.NS"]["promoted"] is True
     assert json.loads(live.LATEST_FILE.read_text())["stocks"]["HOT.NS"]["price"] == 110.0
 
     # 3. TCS reaches its target on a live price -> one pick message

@@ -32,8 +32,12 @@ def setup_logging():
         RotatingFileHandler(LOG_DIR / "app.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8")]
     if sys.stdout is not None:  # None under pythonw.exe (autostart, no console window)
         handlers.append(logging.StreamHandler(sys.stdout))
+    from src import logsafe
+    logsafe.install(handlers)  # bot tokens / secrets never reach the log file
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handlers)
+    if logsafe.scrub_files(LOG_DIR):
+        logging.getLogger(__name__).info("Removed secrets from old log files.")
     for noisy in ("urllib3",):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 

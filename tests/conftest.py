@@ -14,7 +14,8 @@ from src.market import IST  # noqa: E402
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Redirects every file the code writes into a temp folder and captures Telegram sends."""
-    from src import alerts, bot, config, health, live, pickwatch, scanner, store, tracking
+    from src import alerts, bot, config, data, health, live, pickwatch, scanner, store, tracking
+    monkeypatch.setattr(data, "DAILY_DIR", tmp_path / "history" / "1d")
     monkeypatch.setattr(alerts, "ALERT_LOG", tmp_path / "alerts.csv")
     monkeypatch.setattr(live, "LATEST_FILE", tmp_path / "latest.json")
     monkeypatch.setattr(live, "HEARTBEAT_FILE", tmp_path / "heartbeat")
@@ -23,6 +24,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(pickwatch, "LIVE_FILE", tmp_path / "picks_live.json")
     monkeypatch.setattr(health, "HEALTH_FILE", tmp_path / "health.json")
     monkeypatch.setattr(alerts, "COOLDOWN_FILE", tmp_path / "cooldown.json")
+    monkeypatch.setattr(alerts, "OUTBOX_FILE", tmp_path / "telegram_outbox.json")
     monkeypatch.setattr(tracking, "TRACK_FILE", tmp_path / "track_record.csv")
     monkeypatch.setattr(tracking, "STATE_DIR", tmp_path)
     monkeypatch.setattr(store, "HISTORY_DIR", tmp_path / "history")

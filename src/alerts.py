@@ -16,6 +16,8 @@ from .verdict import one_line
 log = logging.getLogger(__name__)
 ALERT_LOG = DATA_DIR / "alerts.csv"
 COOLDOWN_FILE = STATE_DIR / "cooldown.json"
+OUTBOX_FILE = STATE_DIR / "telegram_outbox.json"   # messages that couldn't be sent (network down)
+OUTBOX_MAX_AGE = timedelta(hours=3)                # older queued messages are dropped, not sent late
 FIELDS = ["time", "ticker", "kind", "direction", "price", "message"]
 
 
@@ -42,7 +44,8 @@ def _split_message(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
     return parts
 
 
-def _post(token: str, chat: str, text: str, attempts: int = 3) -> bool:
+def _post(token: str, chat: str, text: str, attempts: int = 3) -> bool | None:
+    """True = sent, False = Telegram refused it (retrying won't help), None = couldn't reach Telegram."""
     for attempt in range(attempts):
         try:
             r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
@@ -67,8 +70,8 @@ def _post(token: str, chat: str, text: str, attempts: int = 3) -> bool:
             continue
         log.error("Telegram error %s: %s", r.status_code, r.text[:200])
         return False  # 4xx other than 429: retrying won't help
-    log.error("Telegram send gave up after %d attempts", attempts)
-    return False
+    log.error("Telegram send gave up after %d attempts; message kept in the outbox", attempts)
+    return None
 
 
 def tg_call(cfg: dict, method: str, **params) -> dict | None:
@@ -109,12 +112,76 @@ def send_telegram(cfg: dict, text: str) -> bool:
     if not token or not chat:
         log.warning("Telegram not configured; alert only logged: %s", text.replace("\n", " | "))
         return False
+    parts = _split_message(text)
+    if _load_outbox():  # earlier messages are still waiting: keep the order, queue behind them
+        _queue(parts)
+        flush_outbox(cfg)
+        return False
     ok = True
-    for i, part in enumerate(_split_message(text)):
+    for i, part in enumerate(parts):
         if i:
             time.sleep(1.1)  # stay under ~1 message/second per chat
-        ok = _post(token, chat, part) and ok
+        res = _post(token, chat, part)
+        if res is None:  # network down: keep this and the remaining parts for later
+            _queue(parts[i:])
+            return False
+        ok = res and ok
     return ok
+
+
+def _load_outbox() -> list[dict]:
+    try:
+        return json.loads(OUTBOX_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def _save_outbox(items: list[dict]):
+    try:
+        if items:
+            OUTBOX_FILE.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        else:
+            OUTBOX_FILE.unlink(missing_ok=True)
+    except OSError as e:
+        log.error("Could not save the Telegram outbox: %s", e)
+
+
+def _queue(parts: list[str]):
+    items = _load_outbox()
+    at = now_ist().isoformat(timespec="seconds")
+    items += [{"at": at, "text": p} for p in parts]
+    _save_outbox(items[-200:])  # never grows without bound
+    log.warning("Telegram unreachable: %d message(s) waiting in the outbox", len(items))
+
+
+def flush_outbox(cfg: dict) -> int:
+    """Sends queued messages (oldest first) once Telegram is reachable again. Messages older than
+    OUTBOX_MAX_AGE are dropped: a 3-hour-old price alert would only mislead. Returns how many were sent."""
+    items = _load_outbox()
+    if not items:
+        return 0
+    tg = cfg.get("telegram", {})
+    token, chat = tg.get("bot_token"), tg.get("chat_id")
+    if not tg.get("enabled", True) or not token or not chat:
+        return 0
+    now = now_ist()
+    fresh = [m for m in items if now - datetime.fromisoformat(m["at"]) <= OUTBOX_MAX_AGE]
+    if len(fresh) < len(items):
+        log.warning("Dropped %d queued Telegram message(s) older than %s", len(items) - len(fresh), OUTBOX_MAX_AGE)
+    sent = 0
+    while fresh:
+        m = fresh[0]
+        res = _post(token, chat, f"⏱️ <i>Delayed – from {m['at'][11:16]} IST</i>\n{m['text']}", attempts=1)
+        if res is None:
+            break  # still offline: try again on the next loop
+        fresh.pop(0)
+        sent += bool(res)
+        if fresh:
+            time.sleep(1.1)
+    _save_outbox(fresh)
+    if sent:
+        log.info("Sent %d delayed Telegram message(s) from the outbox", sent)
+    return sent
 
 
 class AlertManager:

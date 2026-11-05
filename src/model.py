@@ -136,13 +136,14 @@ def build_daily_dataset(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None
     return pd.concat(frames).sort_index()
 
 
-def build_intraday_dataset(intra: dict[str, pd.DataFrame]) -> pd.DataFrame:
+def build_intraday_dataset(intra: dict[str, pd.DataFrame], mkt: pd.DataFrame | None = None) -> pd.DataFrame:
     frames = []
+    keep = INTRADAY_FEATURES + ["target", "fwd_ret"]
     for t, df in intra.items():
         if len(df) < 500:
             log.warning("Skipping %s: only %d intraday bars", t, len(df))
             continue
-        f = intraday_features(df).iloc[30:]
+        f = intraday_features(df, mkt).iloc[30:][keep].astype("float32")  # ~1/4 of the memory
         f["ticker"] = t
         frames.append(f)
     if not frames:
@@ -235,8 +236,7 @@ def training_tickers(cfg: dict) -> list[str]:
 
 
 def train_all(cfg: dict) -> dict:
-    from .data import get_daily, get_intraday
-    from .store import save_intraday, merged_history
+    from .data import get_daily, get_intraday_history
 
     wl = cfg["watchlist"]
     tickers = training_tickers(cfg)
@@ -249,15 +249,14 @@ def train_all(cfg: dict) -> dict:
     out = {"daily": train("daily", build_daily_dataset(daily, mkt), DAILY_FEATURES, "next_intraday_ret",
                           focus=wl)}
 
-    log.info("Downloading %s intraday bars (%d days) for %d stocks ...", interval,
-             cfg["history"]["intraday_days"], len(tickers))
-    intra = {}
-    for i in range(0, len(tickers), 50):  # batches keep progress visible in the log
-        intra.update(get_intraday(tickers[i:i + 50], interval, cfg["history"]["intraday_days"]))
-    save_intraday(intra, interval)               # grow the local archive
-    full = merged_history(intra, interval)       # train on everything archived
+    sessions = int(cfg["history"]["intraday_days"])
+    log.info("Loading %d sessions of %s bars for %d stocks + %s (archive + new downloads) ...",
+             sessions, interval, len(tickers), idx)
+    full = get_intraday_history(tickers + [idx], interval, sessions)
+    mkt_i = full.pop(idx, None)
     n_days = len({d for df in full.values() for d in df.index.date})
-    log.info("Intraday training set: %d sessions (archive + fresh download)", n_days)
-    out["intraday"] = train("intraday", build_intraday_dataset(full), INTRADAY_FEATURES, "fwd_ret", focus=wl)
+    log.info("Intraday training set: %d sessions", n_days)
+    out["intraday"] = train("intraday", build_intraday_dataset(full, mkt_i), INTRADAY_FEATURES, "fwd_ret",
+                            focus=wl)
     TRAIN_STAMP.write_text(json.dumps({"at": datetime.now().isoformat(timespec="seconds")}))
     return out

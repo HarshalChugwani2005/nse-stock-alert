@@ -53,8 +53,8 @@ public and need no login. Live prices need an Upstox app and a daily login:
 
 | | Logged in to Upstox | Not logged in |
 |---|---|---|
-| Live prices (dashboard, `/price`, pick entries) | every 5 s | last 5-minute bar |
-| Your price-level alerts | within ~5 s of the cross | at each 5-minute bar close |
+| Live prices (dashboard, `/price`, pick entries) | streamed, ~1 s (5 s polling if the stream drops) | last 5-minute bar |
+| Your price-level alerts | within ~1 s of the cross | at each 5-minute bar close |
 | Technical / volume / ML alerts | ~3 s after each 5-minute bar closes | same |
 | Market scanner | every 30 s (live quotes) | every 5 min (day bars, one request per stock) |
 
@@ -72,6 +72,11 @@ Every trading day (Upstox logins expire at 03:30 and can't be refreshed):
 - Or run `python app.py upstox-login`, or use *Log in to Upstox* in Settings.
 
 Until you log in, everything keeps working on 5-minute bars; only the live-price features wait.
+Once logged in, prices arrive over Upstox's WebSocket feed (`data.stream`, on by default); if the
+stream drops, the engine polls every `data.ltp_seconds` until it reconnects.
+
+The app stays under Upstox's request limits (50/s, 500/min, 2000/30 min) by itself. Background work
+such as a training download uses a smaller share, so live scans never wait for it.
 Check the connection any time with `python app.py live-check` or `/status`.
 
 ### Run it automatically (Windows, recommended)
@@ -128,6 +133,7 @@ python app.py test-telegram   # send a test message
 python app.py upstox-login    # log in to Upstox for today's real-time data
 python app.py live-check      # show the data source and live prices right now
 python -m pytest              # run the tests (pip install -r requirements-dev.txt first)
+NSE_LIVE_TESTS=1 python -m pytest -m live   # also check the real Upstox API (no login needed)
 ```
 
 On Mac/Linux, run these with `.venv/bin/python` instead of `python`. On Windows, use `.venv\Scripts\python`.
@@ -136,7 +142,11 @@ On Mac/Linux, run these with `.venv/bin/python` instead of `python`. On Windows,
 
 Everything in the Settings tab is stored in `config.yaml`, which you can also edit by hand:
 
-- `watchlist` – any NSE stock as `SYMBOL.NS` (BSE stocks are not supported).
+- `watchlist` – NSE stocks as `SYMBOL.NS`, BSE stocks as `SYMBOL.BO`.
+- `market_index` – `^NSEI` (NIFTY 50, default), `^NSEBANK` or `^BSESN` (SENSEX).
+- `history.intraday_days` – sessions of 5-minute bars the intraday model trains on (default 250, about
+  a year). The first download takes 30–60 minutes because of Upstox's limits; it runs in the background
+  and later runs fetch only the new days.
 - `signals.*` – thresholds for each alert type, or `enabled: false` to switch one off.
 - `signals.technical.*` – individual crosses (`rsi_cross`, `vwap_cross`, `bollinger_breakout`,
   `macd_cross`, `ema_cross`; MACD and EMA are off by default because they fire very often on short bars)
@@ -162,6 +172,9 @@ Everything in the Settings tab is stored in `config.yaml`, which you can also ed
 - `live.alert_cooldown_minutes` – stops the same alert repeating. "Day move" alerts are sent once per day.
 - `extra_holidays` – NSE holidays to add by hand (e.g. `["2027-01-26"]`) if the holiday calendar package
   doesn't know the year yet; the bot warns in the log and on Telegram when it looks incomplete.
+
+Saving from the dashboard keeps the comment lines in `config.yaml` (a comment at the end of a value
+line is not kept).
 
 **Secrets:** the Telegram bot token and chat id are stored in `.env` (git-ignored), not in `config.yaml`,
 so `config.yaml` is safe to share. Environment variables `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` override `.env`.
@@ -242,14 +255,20 @@ This is the number that matters: judge the picks on at least a month of it.
   `training.universe` index (NIFTY 200 by default, ~10× more examples), but the AUC that decides
   promotion, the picks' edge warning and the ML-alert gate is measured **on your watchlist stocks only**.
   Set `training.universe: watchlist` to train on the watchlist alone.
-- **Growing intraday history:** each day's 5-minute bars are archived in `data/history/`, and the
-  intraday model trains on the whole archive.
+- **Stored history:** daily bars live in `data/history/1d/` and 5-minute bars in `data/history/5m/`.
+  Only new days are downloaded; if Upstox re-adjusts a stock's past prices (split, bonus), that stock's
+  history is downloaded again. The intraday model trains on the newest `history.intraday_days` sessions.
+- **Training runs in the background** in the engine, so alerts keep working during the weekly retrain.
+- **Picks need an edge:** `daily_picks.require_model_edge` is on by default, so no picks are sent while
+  the daily model's walk-forward AUC on your watchlist is below `min_test_auc`.
 
 ## Honest limitations
 
 - **Without the daily Upstox login there are no live prices**, only 5-minute bars. Daily history is
-  adjusted for splits and bonuses, not for dividends. Only NSE stocks are supported (no BSE `.BO`).
-- Live prices are polled every 5 s (one request for the whole watchlist), not streamed tick by tick.
+  adjusted for splits and bonuses, not for dividends.
+- If Telegram can't be reached, messages wait in `data/state/telegram_outbox.json` and are sent (marked
+  "Delayed") when it's back. Messages more than 3 hours old are dropped instead.
+- Secrets (bot token, Upstox tokens) are removed from every log line before it is written.
 - **Short-term price direction is close to a coin flip.** Expect walk-forward AUC around 0.50–0.54.
   A model with a small edge can still lose money after brokerage, STT and slippage. ML alerts mute
   themselves if the intraday model's test AUC is below `signals.ml.min_test_auc`.
@@ -268,7 +287,9 @@ dashboard.py                 Streamlit dashboard
 config.yaml                  watchlist, thresholds, schedule (no secrets)
 src/config.py                config + .env loading, defaults
 src/data.py                  daily/intraday bars from Upstox, cache (IST timestamps)
-src/upstox.py                Upstox login, live LTP/quotes, public candles
+src/upstox.py                Upstox login, live LTP/quotes, public candles, rate limiter
+src/stream.py                Upstox WebSocket price stream
+src/logsafe.py               removes secrets from log lines
 src/store.py                 local 5-minute bar archive
 src/market.py                NSE hours and holidays
 src/indicators.py            RSI, MACD, EMA, Bollinger, ATR, VWAP

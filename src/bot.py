@@ -301,7 +301,7 @@ class CommandBot:
         t = _norm(args[0])
         d = get_daily([t], years=1).get(t)
         if d is None or d.empty:
-            return f"Upstox has no data for {t}. Check the NSE symbol (BSE stocks are not supported)."
+            return f"Upstox has no data for {t}. Check the symbol (NSE: SYMBOL, BSE: SYMBOL.BO)."
 
         def fn(cfg):
             if t in cfg["watchlist"]:

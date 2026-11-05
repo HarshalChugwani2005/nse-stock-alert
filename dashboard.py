@@ -161,7 +161,7 @@ def _rows_from_bars() -> list[dict]:
 
 @st.cache_data(ttl=1800, max_entries=4, show_spinner=False)
 def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
-    data = intraday(tuple(WL))
+    data = intraday(tuple(WL) + (IDX,))
     dd = daily(tuple(WL))
     today = now_ist().date()
     rows = []
@@ -169,7 +169,7 @@ def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
         df = data.get(t)
         if df is None or df.empty:
             continue
-        f = intraday_features(df)
+        f = intraday_features(df, data.get(IDX))
         n = f.iloc[-1]
         d = dd.get(t)
         prev = float(d[d.index.date < today]["Close"].iloc[-1]) if d is not None and len(d) else np.nan

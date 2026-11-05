@@ -20,7 +20,7 @@ DAILY_FEATURES = [
 INTRADAY_FEATURES = [
     "r1", "r3", "r6", "r12", "rsi", "macd_hist_n", "dist_vwap", "dist_ema21",
     "vol_ratio", "bar_range_atr", "mins_since_open", "day_ret", "day_range_pos",
-    "bb_pctb",
+    "bb_pctb", "gap_pct", "mkt_r6", "mkt_day_ret", "rel_r6",
 ]
 
 INTRADAY_HORIZON = 6  # bars -> 30 minutes on 5-minute data
@@ -56,7 +56,8 @@ def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.Data
     return d
 
 
-def intraday_features(df: pd.DataFrame) -> pd.DataFrame:
+def intraday_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.DataFrame:
+    """mkt: the index's bars at the same interval (NIFTY 50), for market-relative features."""
     d = add_all(df, intraday=True)
     c = d["Close"]
     day = pd.Series(d.index.date, index=d.index)
@@ -75,6 +76,18 @@ def intraday_features(df: pd.DataFrame) -> pd.DataFrame:
     lo = d["Low"].groupby(day).cummin()
     d["day_range_pos"] = (c - lo) / (hi - lo).replace(0, np.nan)
     d["bb_pctb"] = (c - d["bb_lo"]) / (d["bb_up"] - d["bb_lo"]).replace(0, np.nan)
+    # Opening gap vs. the previous session's last close (NaN on the first session).
+    last_close = c.groupby(day).last()
+    prev_close = pd.Series(last_close.shift(1).reindex(day.values).values, index=d.index)
+    d["gap_pct"] = day_open / prev_close - 1
+    if mkt is not None and not mkt.empty:
+        m = mkt["Close"].reindex(d.index).ffill()
+        mday = pd.Series(d.index.date, index=d.index)
+        d["mkt_r6"] = m.groupby(mday).pct_change(6)
+        d["mkt_day_ret"] = m / mkt["Open"].reindex(d.index).groupby(mday).transform("first") - 1
+    else:
+        d["mkt_r6"] = d["mkt_day_ret"] = np.nan  # LightGBM handles missing values
+    d["rel_r6"] = d["r6"] - d["mkt_r6"]
     # Target: close 30 minutes later (same day only) higher than now
     fut = g.shift(-INTRADAY_HORIZON)
     d["fwd_ret"] = fut / c - 1

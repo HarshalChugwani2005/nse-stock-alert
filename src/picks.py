@@ -82,7 +82,7 @@ def compute_picks(cfg: dict, daily: dict, mkt: pd.DataFrame | None,
         if live and intra and t in intra and not intra[t].empty:
             idf = intra[t][intra[t].index.date == today]
             if not idf.empty:
-                fi = intraday_features(intra[t]).loc[idf.index]
+                fi = intraday_features(intra[t], intra.get(cfg.get("market_index", "^NSEI"))).loc[idf.index]
                 lr = fi.iloc[-1]
                 row["price"] = float(live_prices.get(t) or lr["Close"])
                 row["gap_pct"] = float(idf["Open"].iloc[0] / r["Close"] - 1) * 100

@@ -1,0 +1,148 @@
+"""Loads config.yaml (+ secrets from .env) and exposes project paths.
+
+Secrets (Telegram bot token and chat id) live in `.env`, never in config.yaml,
+so config.yaml can be shared or committed safely.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+CACHE_DIR = DATA_DIR / "cache"
+STATE_DIR = DATA_DIR / "state"
+MODEL_DIR = ROOT / "models"
+LOG_DIR = ROOT / "logs"
+CONFIG_FILE = ROOT / "config.yaml"
+ENV_FILE = ROOT / ".env"
+# (config section, key) -> environment / .env variable
+SECRET_KEYS = {("telegram", "bot_token"): "TELEGRAM_BOT_TOKEN", ("telegram", "chat_id"): "TELEGRAM_CHAT_ID",
+               ("upstox", "api_key"): "UPSTOX_API_KEY", ("upstox", "api_secret"): "UPSTOX_API_SECRET"}
+
+for d in (DATA_DIR, CACHE_DIR, STATE_DIR, MODEL_DIR, LOG_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+
+def read_env_file(path: Path | None = None) -> dict[str, str]:
+    """Minimal KEY=VALUE parser (no extra dependency)."""
+    path = path or ENV_FILE
+    out: dict[str, str] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def write_env_file(values: dict[str, str], path: Path | None = None) -> None:
+    """Updates the given keys in .env, keeping any other lines."""
+    path = path or ENV_FILE
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    remaining = dict(values)
+    out = []
+    for line in lines:
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+        if key in remaining:
+            out.append(f"{key}={remaining.pop(key)}")
+        else:
+            out.append(line)
+    out += [f"{k}={v}" for k, v in remaining.items()]
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def _migrate_secrets(path: Path) -> None:
+    """One-time move of a token/chat id found in config.yaml into .env."""
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    found = {env: str((cfg.get(sec) or {})[k]) for (sec, k), env in SECRET_KEYS.items()
+             if (cfg.get(sec) or {}).get(k)}
+    if not found:
+        return
+    existing = read_env_file()
+    write_env_file({k: v for k, v in found.items() if not existing.get(k)})
+    for sec, k in SECRET_KEYS:
+        (cfg.get(sec) or {}).pop(k, None)
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+
+
+# Defaults for settings added after the first release, so older config.yaml files keep working.
+DEFAULTS = {
+    "extra_holidays": [],
+    "telegram": {"commands": True},
+    # All data comes from Upstox: bars need no login; live prices (LTP) need today's login.
+    "data": {"ltp_seconds": 5, "bar_settle_seconds": 3},
+    "upstox": {"redirect_uri": "http://127.0.0.1:5055/upstox/callback", "login_reminder_at": "08:30"},
+    "reports": {"premarket_brief": True, "brief_at": "09:05", "eod_summary": True, "eod_at": "15:35"},
+    "tracking": {"cost_pct": 0.1, "live_alerts": True},
+    # Models learn from the watchlist + this index (more examples); judged on the watchlist.
+    "training": {"universe": "nifty200"},
+    # One pinned Telegram message, edited in place during the session.
+    "board": {"enabled": True, "every_seconds": 60, "pin": True},
+    # Market-wide scanner: live snapshot of a whole NSE index, hot stocks join the full scan.
+    "scanner": {"enabled": True, "universe": "nifty200", "every_seconds": 30, "no_login_every_minutes": 5,
+                "min_turnover_cr": 25, "min_rvol": 2.0, "min_move_atr": 1.0, "max_promoted": 10,
+                "hold_minutes": 45, "skip_first_minutes": 5, "alert": True},
+    # Stale-feed alarm: tells you when live data stops arriving during market hours.
+    "health": {"enabled": True, "stale_seconds": 60, "frozen_minutes": 3, "bars_grace_minutes": 5,
+               "scan_fail_minutes": 5},
+    # BUY / SELL / AVOID call per stock (dashboard, alerts, /verdict).
+    "verdict": {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
+                "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
+    "daily_picks": {"min_test_auc": 0.52, "require_model_edge": False},
+    "signals": {
+        "quiet_after_open_minutes": 15,
+        "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},
+        "technical": {"timeframe": "5m", "rsi_cross": True},
+    },
+}
+
+
+def _merge_defaults(cfg: dict, defaults: dict) -> dict:
+    for k, v in defaults.items():
+        if isinstance(v, dict):
+            node = cfg.get(k)
+            if not isinstance(node, dict):
+                node = cfg[k] = {}
+            _merge_defaults(node, v)
+        else:
+            cfg.setdefault(k, v)
+    return cfg
+
+
+def load_config(path: str | Path | None = None) -> dict:
+    path = Path(path) if path else CONFIG_FILE
+    _migrate_secrets(path)
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    _merge_defaults(cfg, DEFAULTS)
+
+    env = read_env_file()
+    for (sec, k), name in SECRET_KEYS.items():
+        if not isinstance(cfg.get(sec), dict):
+            cfg[sec] = {}
+        cfg[sec][k] =str(os.getenv(name) or env.get(name) or "")
+    return cfg
+
+
+def save_config(cfg: dict, path: str | Path | None = None) -> None:
+    """Writes config.yaml without secrets; tokens/keys go to .env."""
+    path = Path(path) if path else CONFIG_FILE
+    secrets = {name: str((cfg.get(sec) or {}).get(k) or "") for (sec, k), name in SECRET_KEYS.items()}
+    # Only persist secrets that didn't come from real environment variables.
+    to_file = {name: v for name, v in secrets.items() if os.getenv(name) != v}
+    if to_file:
+        write_env_file(to_file)
+    clean = dict(cfg)
+    for sec in {s for s, _ in SECRET_KEYS}:
+        if isinstance(cfg.get(sec), dict):
+            clean[sec] = {k: v for k, v in cfg[sec].items() if (sec, k) not in SECRET_KEYS}
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(clean, f, sort_keys=False, allow_unicode=True)

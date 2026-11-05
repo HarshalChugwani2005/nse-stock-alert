@@ -1,0 +1,294 @@
+# NSE Stock Alert
+
+Analyses real NSE stock history, predicts short-term moves during market hours (9:15–15:30 IST),
+and sends alerts to Telegram, with a live web dashboard.
+
+All prices come from the Upstox API. There is no sample or simulated data anywhere in the code:
+if Upstox returns nothing for a stock, it is retried, then skipped and logged.
+
+## What it does
+
+| Feature | How |
+|---|---|
+| Historical analysis | ~8 years of daily bars + 5-minute bars for every stock in your watchlist, plus the NIFTY 50 index as market context. 5-minute bars are archived locally every day, so the training history keeps growing |
+| Predictions | Two LightGBM models: **daily** (will the next session close above its open?) and **intraday** (will the price be higher 30 minutes from now?), tested walk-forward on data they never saw |
+| Live scanning | NSE hours 09:15–15:30 IST, holidays handled. A full scan ~3 s after each 5-minute bar closes; once logged in to Upstox, also real-time prices every 5 s |
+| Alerts | Technical (RSI, VWAP, Bollinger; MACD/EMA optional), volume spikes and fast moves, your own price levels, ML predictions. By default only sent when 2+ signals agree, as one message per scan |
+| Market scanner | The whole NIFTY 200 (or 50/100/500) every 30 s (logged in): stocks with unusual volume *and* a real move are announced and join the full live scan. Breadth, gainers, losers in `/movers` and the dashboard |
+| Daily buy picks | At 09:35 IST: top intraday long candidates with entry, stop-loss and target |
+| Live pick tracking | Live P&L for today's picks, and a Telegram message the moment one hits its target or stop |
+| Track record | After each close, the day's picks are replayed on real 5-minute bars (target / stop / close, after costs) |
+| Live board | One pinned Telegram message, edited every minute: NIFTY, breadth, picks P&L, your watchlist, unusual stocks. `/board` re-posts it |
+| Stale-feed alarm | A Telegram message if live prices stop, freeze, or the Upstox login lapses during market hours, and another when they're back |
+| Reports | Pre-market brief at 09:05, end-of-day summary at 15:35 |
+| Buy / Sell / Avoid | Every scanned stock gets a verdict from VWAP, EMA 9/21, MACD, the daily trend (1 vote each) and the ML model (2 votes, only when it has a proven edge). ≥ +3 → BUY, ≤ −3 → SELL (intraday short or exit), otherwise AVOID. Vetoed when overbought/oversold, volume has dried up, or after 14:45. Comes with a stop-loss and target, and shows in the dashboard, in every alert and via `/verdict`. Tune it under `verdict:` in `config.yaml` |
+| Telegram commands | `/status`, `/picks`, `/price`, `/add`, `/level`, `/mute` … from your phone |
+| Dashboard | Live watchlist, market scanner, charts, picks (with live P&L), track record, alert history, model performance, settings |
+
+## Quick start (3 steps)
+
+1. **Install Python 3.13** from https://www.python.org/downloads/ (the pinned package versions need a
+   recent Python; 3.13 is what this is tested with). Windows: tick **"Add Python to PATH"** during install.
+2. **Unzip** this folder anywhere.
+3. **Start it:**
+   - Windows: double-click **`start.bat`**
+   - Mac/Linux: open a terminal in the folder and run **`./start.sh`**
+
+The first start does everything for you:
+
+- installs the packages (a few minutes; again only when `requirements.txt` changes)
+- asks for your Telegram bot token. To get one, open **@BotFather** in Telegram, send `/newbot`
+  and follow the prompts. Then send your new bot any message and the setup finds your chat ID by
+  itself. (Press Enter to skip Telegram; alerts still show on the dashboard.)
+- downloads real market history and trains the models (a few minutes)
+- opens the dashboard at **http://localhost:8501** and starts the alert engine
+
+It sleeps outside market hours and on NSE holidays, wakes for the 09:05 brief and the 9:15 open,
+and retrains itself every week.
+
+### Market data (Upstox)
+
+All data comes from Upstox. Price bars (8 years of daily bars, 5-minute bars, today's bars) are
+public and need no login. Live prices need an Upstox app and a daily login:
+
+| | Logged in to Upstox | Not logged in |
+|---|---|---|
+| Live prices (dashboard, `/price`, pick entries) | every 5 s | last 5-minute bar |
+| Your price-level alerts | within ~5 s of the cross | at each 5-minute bar close |
+| Technical / volume / ML alerts | ~3 s after each 5-minute bar closes | same |
+| Market scanner | every 30 s (live quotes) | every 5 min (day bars, one request per stock) |
+
+One-time setup:
+1. Log in to Upstox and open the developer apps page (Upstox account → Apps / developer console),
+   create a new app, and set its **Redirect URL** to exactly
+   `http://127.0.0.1:5055/upstox/callback`.
+2. Copy the app's **API key** and **API secret** into the dashboard: **⚙️ Settings → Live data
+   (Upstox)** → *Save Upstox keys* (they're stored in `.env`, never in `config.yaml`).
+
+Every trading day (Upstox logins expire at 03:30 and can't be refreshed):
+- At 08:30 the bot sends a Telegram message with a login link. **On this PC**, tap/click it and log in;
+  the engine catches the login by itself. **On a phone**, the page after login won't load: copy its
+  address and send it to the bot as `/upstox <address>`.
+- Or run `python app.py upstox-login`, or use *Log in to Upstox* in Settings.
+
+Until you log in, everything keeps working on 5-minute bars; only the live-price features wait.
+Check the connection any time with `python app.py live-check` or `/status`.
+
+### Run it automatically (Windows, recommended)
+
+Double-click **`install_autostart.bat`** once. The engine then starts hidden (no window) when you log
+on, and again every weekday at 08:50 in case it stopped. Only one copy ever runs: starting
+`start.bat` while it's running just opens the dashboard. Logs are in `logs/app.log`.
+To stop running automatically, double-click **`uninstall_autostart.bat`**.
+
+Your computer must be on (not asleep) and online during market hours.
+
+## Telegram commands
+
+Send these to your bot (only your own chat id is obeyed):
+
+| Command | What it does |
+|---|---|
+| `/status` | market, data feed health, last scan, stocks added by the scanner, alerts today, mute state, model AUCs |
+| `/picks` | latest daily picks, with live P&L and target/stop status during the session |
+| `/movers` (or `/scan`) | market scanner: unusual stocks across the index, breadth, top gainers and losers |
+| `/board` | re-post the pinned live board at the bottom of the chat (after hours: show the final one) |
+| `/price INFY` | price, day change, RSI, VWAP, model P(up) |
+| `/verdict` · `/verdict INFY` | BUY / SELL calls with stop-loss and target (AVOIDs listed by name), or one stock in detail |
+| `/add TATASTEEL`, `/remove TATASTEEL` | edit the watchlist |
+| `/level SBIN above 850 breakout` | add a price alert (`below` works too) |
+| `/levels`, `/unlevel SBIN` | list / remove price alerts |
+| `/mute 30m`, `/mute 2h`, `/mute today`, `/unmute` | pause alerts (picks and reports still arrive) |
+| `/track` | the picks' paper-trading record |
+| `/brief` | pre-market brief now |
+| `/upstox`, `/upstox <address>` | live-data login status / link; finish the login from a phone |
+
+## Changing settings
+
+Use the dashboard's **⚙️ Settings** tab to add or remove stocks, set price levels, switch alert types
+and noise control (confluence, quiet period, 5m/15m), change picks (time, count, score, stop/target,
+the model-edge rule), reports, scan interval and Telegram. Changes apply within a minute; there's no
+need to restart (except for switching Telegram commands on or off).
+
+## Commands (optional, for advanced use)
+
+```bash
+python app.py start           # what start.bat runs: setup if needed + engine + dashboard
+python app.py start --no-browser
+python app.py setup           # (re)connect Telegram
+python app.py train           # retrain now and print the walk-forward test results
+python app.py once            # one scan right now, prints the state
+python app.py scan            # one market-wide scan right now, prints the movers
+python app.py picks           # compute and send buy candidates now (next session after 15:45)
+python app.py track           # score all saved picks from the last ~60 days
+python app.py brief           # send the pre-market brief now
+python app.py live            # engine only, no dashboard
+python app.py dashboard       # dashboard only
+python app.py test-telegram   # send a test message
+python app.py upstox-login    # log in to Upstox for today's real-time data
+python app.py live-check      # show the data source and live prices right now
+python -m pytest              # run the tests (pip install -r requirements-dev.txt first)
+```
+
+On Mac/Linux, run these with `.venv/bin/python` instead of `python`. On Windows, use `.venv\Scripts\python`.
+
+## config.yaml
+
+Everything in the Settings tab is stored in `config.yaml`, which you can also edit by hand:
+
+- `watchlist` – any NSE stock as `SYMBOL.NS` (BSE stocks are not supported).
+- `signals.*` – thresholds for each alert type, or `enabled: false` to switch one off.
+- `signals.technical.*` – individual crosses (`rsi_cross`, `vwap_cross`, `bollinger_breakout`,
+  `macd_cross`, `ema_cross`; MACD and EMA are off by default because they fire very often on short bars)
+  and `timeframe: 5m | 15m`.
+- `signals.confluence` – when enabled (default), an alert is sent only if `min_signals` different signal types
+  agree in the same direction within `window_minutes`. Your price levels and big day moves are always sent.
+- `signals.quiet_after_open_minutes` – no alerts in the first minutes after 09:15 (price levels excepted).
+- `signals.price_levels.levels` – your own breakout / stop-loss levels.
+- `daily_picks` – send time, number of picks, minimum score, stop/target sizing; `min_test_auc` and
+  `require_model_edge` (see below).
+- `reports` – pre-market brief and end-of-day summary on/off and times. Write times in quotes
+  (`'15:35'`): unquoted, YAML reads some times as numbers.
+- `tracking.cost_pct` – round-trip cost used for the track record (default 0.1%).
+  `tracking.live_alerts` – Telegram message when a pick hits its target or stop (default on).
+- `scanner` – the market-wide scan: `universe` (`nifty50 | nifty100 | nifty200 | nifty500`), how often
+  (`every_seconds` when logged in, `no_login_every_minutes` without), what counts as unusual (`min_rvol`,
+  `min_move_atr`, `min_turnover_cr`), and `max_promoted` / `hold_minutes` for stocks added to the live scan.
+- `board` – the pinned live board: `enabled`, `every_seconds` (60), `pin`.
+- `training.universe` – which index the models also learn from (`nifty50 | nifty100 | nifty200 | nifty500 | watchlist`).
+- `health` – the stale-feed alarm: `stale_seconds` (failed price requests), `frozen_minutes` (no price
+  changed at all), `bars_grace_minutes`, `scan_fail_minutes`.
+- `telegram.commands` – Telegram commands on/off.
+- `live.alert_cooldown_minutes` – stops the same alert repeating. "Day move" alerts are sent once per day.
+- `extra_holidays` – NSE holidays to add by hand (e.g. `["2027-01-26"]`) if the holiday calendar package
+  doesn't know the year yet; the bot warns in the log and on Telegram when it looks incomplete.
+
+**Secrets:** the Telegram bot token and chat id are stored in `.env` (git-ignored), not in `config.yaml`,
+so `config.yaml` is safe to share. Environment variables `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` override `.env`.
+
+## How the picks are scored
+
+1. The daily model gives each stock P(the session closes above its open), using only completed daily bars.
+2. Small adjustments from what today shows so far: trading above VWAP (+), daily trend up (+),
+   overbought daily RSI (−), gap-up over 2% (−).
+3. Stocks above `min_score` are ranked; the top N are sent with
+   entry = current price, stop = entry − 1.0 × intraday ATR, target = entry + 1.5 × intraday ATR.
+
+If the daily model's test AUC is below `daily_picks.min_test_auc` (0.52), picks are sent with a
+**"no proven model edge"** warning: they're then a rule-based watchlist, not predictions. Set
+`require_model_edge: true` to send nothing in that case.
+
+Outside market hours (after 15:45 IST or on weekends), `python app.py picks` scores the *next* session
+using today's final daily bar; levels are reference prices from the last close, so re-check them at the open.
+
+## Market scanner
+
+Your watchlist gets the full treatment (technical signals, confluence, picks). The scanner covers the
+rest of the market cheaply:
+
+1. **Every 30 s** (logged in) it takes one snapshot of every stock in the index: price, day high/low/open,
+   volume (2 requests for 200 stocks). Not logged in, it reads each stock's day bar every 5 minutes instead.
+2. Each stock is rated on two things measured against **its own** history:
+   - **relative volume**: today's volume so far ÷ what it normally trades by this time of day
+     (20-day average × the usual share of a day's volume traded by now);
+   - **move ÷ ATR**: today's change from yesterday's close ÷ its average daily range.
+3. A stock is **unusual** when both are high (default: volume ≥ 2× normal *and* a move ≥ 1 ATR), it trades
+   at least ₹25 crore a day, and it isn't locked at its circuit limit.
+4. Unusual stocks that aren't on your watchlist are **added to the live scan** (up to 10) and announced once
+   with "🔥 Market scanner". They stay for 45 minutes after they stop being unusual.
+
+Replayed on 28 Oct – 3 Nov 2026 (whole-day numbers), this flagged 7–10 of the NIFTY 200 per day.
+The scanner finds stocks that are *moving unusually*; it does not predict where they go next. Relative
+volume uses a typical NSE intraday volume curve, so it's an estimate, least reliable in the first 15 minutes.
+
+## Live pick tracking
+
+From the moment picks are sent, each one is followed live: entry, current price, P&L after costs, and
+⏳ open / 🎯 target / 🛑 stop. A Telegram message arrives the moment a pick hits its target or stop
+(within ~5 s with Upstox; completed 5-minute bars also catch spikes between two price checks). Picks
+computed the evening before are entered at the open, with stop and target shifted by the same amount.
+The rules are the same as the end-of-day track record, so the live view and the record agree.
+
+## Stale-feed alarm
+
+During market hours a quiet chat can mean a quiet market, or a broken feed. The bot tells you (once)
+when:
+- the Upstox login is missing or expired (scans continue on 5-minute bars; the message has the login link),
+- live price requests fail for 60 s,
+- prices come back but none has changed for 3 minutes (halt or stuck feed),
+- the newest 5-minute bar is older than it should be,
+- scans keep failing for 5 minutes,
+
+and again with ✅ when it recovers. Short blips stay silent, and nothing is sent outside market hours.
+`/status` and the dashboard show current problems.
+
+## Track record
+
+After each close, every pick is replayed on that day's real 5-minute bars: exit at the stop or target,
+whichever is touched first (the stop is assumed first if one bar touches both), otherwise at the close.
+Picks made outside market hours are entered at the next open. Results, after `tracking.cost_pct`, are in
+`data/track_record.csv`, the dashboard's **Track record** tab, `/track`, and the daily summary.
+This is the number that matters: judge the picks on at least a month of it.
+
+## How the models are tested and updated
+
+- **Walk-forward:** the most recent 40% of history is split into 4 periods; each is predicted by a model
+  trained only on data before it. The dashboard shows the AUC per period, so you can see whether any
+  edge is stable.
+- **No silent downgrades:** a weekly retrain only replaces the current model if its walk-forward AUC is
+  not worse (within 0.005). Otherwise the old model stays and the candidate's metrics are saved as
+  `models/*_candidate_metrics.json`.
+- **Trained on many stocks, judged on yours:** the models learn from your watchlist plus the
+  `training.universe` index (NIFTY 200 by default, ~10× more examples), but the AUC that decides
+  promotion, the picks' edge warning and the ML-alert gate is measured **on your watchlist stocks only**.
+  Set `training.universe: watchlist` to train on the watchlist alone.
+- **Growing intraday history:** each day's 5-minute bars are archived in `data/history/`, and the
+  intraday model trains on the whole archive.
+
+## Honest limitations
+
+- **Without the daily Upstox login there are no live prices**, only 5-minute bars. Daily history is
+  adjusted for splits and bonuses, not for dividends. Only NSE stocks are supported (no BSE `.BO`).
+- Live prices are polled every 5 s (one request for the whole watchlist), not streamed tick by tick.
+- **Short-term price direction is close to a coin flip.** Expect walk-forward AUC around 0.50–0.54.
+  A model with a small edge can still lose money after brokerage, STT and slippage. ML alerts mute
+  themselves if the intraday model's test AUC is below `signals.ml.min_test_auc`.
+- The last 5-minute bar of the day (15:25) nearly always shows a volume spike from closing trades.
+- This is an analysis and alerting tool, **not investment advice**. Paper-trade it (the Track record
+  does this for you) before risking money, and always use the stop-loss.
+
+## Project layout
+
+```
+start.bat, start.sh          one-click launchers (reinstall packages when requirements.txt changes)
+install_autostart.bat        run hidden at logon + weekday mornings (Windows Task Scheduler)
+uninstall_autostart.bat      remove that
+app.py                       CLI: start / setup / train / live / once / picks / track / brief / dashboard
+dashboard.py                 Streamlit dashboard
+config.yaml                  watchlist, thresholds, schedule (no secrets)
+src/config.py                config + .env loading, defaults
+src/data.py                  daily/intraday bars from Upstox, cache (IST timestamps)
+src/upstox.py                Upstox login, live LTP/quotes, public candles
+src/store.py                 local 5-minute bar archive
+src/market.py                NSE hours and holidays
+src/indicators.py            RSI, MACD, EMA, Bollinger, ATR, VWAP
+src/features.py              model features (no look-ahead)
+src/model.py                 training, walk-forward evaluation, promotion rule
+src/signals.py               alert rules + confluence
+src/alerts.py                Telegram delivery, cooldown, alert log
+src/scanner.py               market-wide scanner (index list, baseline, rating, promotion)
+src/picks.py                 daily buy candidates
+src/pickwatch.py             live tracking of today's picks (target/stop messages)
+src/tracking.py              picks paper-trading record
+src/health.py                stale-feed alarm
+src/board.py                 pinned live board in Telegram
+src/reports.py               pre-market brief, end-of-day summary
+src/bot.py                   Telegram commands
+src/lock.py                  single-instance lock
+src/live.py                  the engine loop and daily schedule
+src/setup_wizard.py          Telegram setup with chat-id auto-detect
+tests/                       pytest suite (no network)
+```
+
+Generated at runtime: `data/` (cache, history, alerts.csv, track_record.csv, state), `models/`,
+`logs/app.log` (rotated at 5 MB), `.env` (Telegram secrets).

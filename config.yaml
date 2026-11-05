@@ -1,0 +1,119 @@
+watchlist:
+- RELIANCE.NS
+- TCS.NS
+- HDFCBANK.NS
+- ICICIBANK.NS
+- INFY.NS
+- SBIN.NS
+- BHARTIARTL.NS
+- ITC.NS
+- LT.NS
+- KOTAKBANK.NS
+- AXISBANK.NS
+- HINDUNILVR.NS
+- BAJFINANCE.NS
+- MARUTI.NS
+- SUNPHARMA.NS
+- TITAN.NS
+- ULTRACEMCO.NS
+- NTPC.NS
+- POWERGRID.NS
+- ASIANPAINT.NS
+market_index: ^NSEI
+history:
+  daily_years: 8
+  intraday_interval: 5m
+  intraday_days: 59
+live:
+  poll_seconds: 60
+  alert_cooldown_minutes: 30
+telegram:
+  enabled: true
+  commands: true
+data:
+  ltp_seconds: 5
+  bar_settle_seconds: 3
+upstox:
+  redirect_uri: http://127.0.0.1:5055/upstox/callback
+  login_reminder_at: 08:30
+reports:
+  premarket_brief: true
+  brief_at: 09:05
+  eod_summary: true
+  eod_at: '15:35'
+tracking:
+  cost_pct: 0.1
+  live_alerts: true
+scanner:
+  enabled: true
+  universe: nifty200
+  every_seconds: 30
+  no_login_every_minutes: 5
+  min_turnover_cr: 25
+  min_rvol: 2.0
+  min_move_atr: 1.0
+  max_promoted: 10
+  hold_minutes: 45
+  skip_first_minutes: 5
+  alert: true
+training:
+  universe: nifty200
+board:
+  enabled: true
+  every_seconds: 60
+  pin: true
+health:
+  enabled: true
+  stale_seconds: 60
+  frozen_minutes: 3
+  bars_grace_minutes: 5
+  scan_fail_minutes: 5
+extra_holidays: []
+signals:
+  quiet_after_open_minutes: 15
+  confluence:
+    enabled: true
+    min_signals: 2
+    window_minutes: 15
+  technical:
+    enabled: true
+    timeframe: 5m
+    rsi_cross: true
+    rsi_overbought: 70
+    rsi_oversold: 30
+    macd_cross: false
+    ema_cross: false
+    bollinger_breakout: true
+    vwap_cross: true
+  volume:
+    enabled: true
+    spike_ratio: 3.0
+    move_pct_15min: 1.0
+    day_move_pct: 3.0
+  ml:
+    enabled: true
+    up_threshold: 0.62
+    down_threshold: 0.38
+    min_test_auc: 0.52
+  price_levels:
+    enabled: true
+    levels: []
+verdict:
+  enabled: true
+  min_score: 3
+  stop_atr_mult: 1.5
+  min_stop_pct: 0.5
+  target_atr_mult: 2.5
+  no_new_trades_after: '14:45'
+  min_vol_ratio: 0.3
+  alert: true
+daily_picks:
+  enabled: true
+  send_at: 09:35
+  top_n: 5
+  min_score: 0.55
+  min_test_auc: 0.52
+  require_model_edge: false
+  stop_atr_mult: 1.0
+  target_atr_mult: 1.5
+  intraday_atr_factor: 0.6

@@ -1,0 +1,116 @@
+"""End to end through the real LiveEngine with a fake Upstox client and a fake clock:
+market scan -> promotion -> full scan includes the promoted stock -> a pick hits its target
+-> the price feed fails -> stale-feed alarm -> recovery message."""
+import copy
+import json
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from src import live, scanner, upstox
+from src.config import load_config
+from src.market import IST
+
+DAY = "2026-11-04"  # a Wednesday (trading day), in the past so no bar counts as "forming"
+
+
+def at(hhmm_ss):
+    return datetime.fromisoformat(f"{DAY} {hhmm_ss}").replace(tzinfo=IST)
+
+
+class FakeUpstox:
+    def __init__(self):
+        self.px = {"TCS.NS": 100.0, "HOT.NS": 110.0, "^NSEI": 24000.0}
+        self.fail = False
+
+    def ltp(self, tickers):
+        if self.fail:
+            raise RuntimeError("connection reset")
+        return {t: {"price": self.px[t], "prev_close": 100.0 if t != "^NSEI" else 24000.0, "ts": "x"}
+                for t in tickers if t in self.px}
+
+    def quotes(self, tickers):
+        return {"HOT.NS": {"price": 110.0, "open": 101.0, "volume": 2_000_000, "prev_close": 100.0},
+                "CALM.NS": {"price": 100.1, "open": 100.0, "volume": 100_000, "prev_close": 100.0}}
+
+
+def _bars(n=40, base=100.0):
+    idx = pd.date_range(f"{DAY} 09:15", periods=n, freq="5min", tz=IST)
+    c = base + np.sin(np.arange(n) / 3)
+    return pd.DataFrame({"Open": c, "High": c + 0.2, "Low": c - 0.2, "Close": c, "Volume": 1000.0}, index=idx)
+
+
+def test_full_session(sandbox, monkeypatch):
+    cfg = copy.deepcopy(load_config())
+    cfg["watchlist"] = ["TCS.NS"]
+    cfg["telegram"].update(enabled=True, bot_token="t", chat_id="1")
+    cfg["daily_picks"]["enabled"] = False
+    cfg["signals"]["ml"]["enabled"] = False
+    cfg["signals"]["price_levels"]["levels"] = []
+    cfg["scanner"].update(enabled=True, max_promoted=5, alert=True)
+    clock = {"now": at("11:00:00")}
+    monkeypatch.setattr(live, "now_ist", lambda: clock["now"])
+    monkeypatch.setattr(live.mdl, "load", lambda name: None)
+    fetched = []
+
+    def fake_intraday(tickers, interval, days=5):
+        fetched.append(list(tickers))
+        live.LAST_SOURCE.update(source="upstox", delayed=False, by_ticker={t: "upstox" for t in tickers})
+        return {t: _bars(base=110.0 if t == "HOT.NS" else 100.0) for t in tickers}
+    monkeypatch.setattr(live, "get_intraday", fake_intraday)
+    monkeypatch.setattr(scanner, "load_universe", lambda name: [{"ticker": t, "symbol": t[:-3], "name": t,
+                                                                 "industry": "X"} for t in ("HOT.NS", "CALM.NS")])
+    monkeypatch.setattr(scanner, "load_baseline", lambda tk, name, today: {
+        t: {"prev_close": 100.0, "prev_high": 101.0, "prev_low": 99.0, "avg_vol": 1_000_000,
+            "turnover_cr": 100.0, "atr_pct": 2.0} for t in tk})
+    (sandbox["dir"] / f"picks_{DAY.replace('-', '')}.json").write_text(json.dumps(
+        {"generated_at": f"{DAY}T09:35:00+05:30", "session": DAY, "mode": "live",
+         "picks": [{"ticker": "TCS.NS", "entry": 100.0, "stop": 98.0, "target": 102.0}]}))
+
+    eng = live.LiveEngine(cfg)
+    eng.daily_date = clock["now"].date()   # skip the daily download
+    client = FakeUpstox()
+    sent = sandbox["sent"]
+
+    # 1. market scan promotes HOT (+10%, volume 6x normal for 11:00) and announces it once
+    assert eng.maybe_scan_market(clock["now"], client) == 1
+    assert "Market scanner" in sent[-1] and "HOT" in sent[-1]
+    assert eng.scan_list() == ["TCS.NS", "HOT.NS"]
+
+    # 2. the bar scan now covers the promoted stock; the snapshot marks it
+    eng.fast_tick(client)
+    state = eng.tick()
+    assert fetched[-1] == ["TCS.NS", "HOT.NS"] and state["HOT.NS"]["promoted"] is True
+    assert json.loads(live.LATEST_FILE.read_text())["stocks"]["HOT.NS"]["price"] == 110.0
+
+    # 3. TCS reaches its target on a live price -> one pick message
+    n = len(sent)
+    clock["now"] = at("11:05:00")
+    client.px["TCS.NS"] = 102.3
+    eng.fast_tick(client)
+    assert len(sent) == n + 1 and "Pick hit target: TCS" in sent[-1]
+    eng.fast_tick(client)
+    assert len(sent) == n + 1
+
+    # 4. live prices fail: alarm only after stale_seconds, once; recovery message after
+    eng.health._send = sent.append
+    client.fail = True
+    for s in range(0, 120, 5):
+        clock["now"] = at("11:10:00") + timedelta(seconds=s)
+        eng.fast_tick(client)
+        eng.health.check(clock["now"])
+    alarms = [m for m in sent if "Live prices stopped updating" in m]
+    assert len(alarms) == 1 and "connection reset" in alarms[0]
+    client.fail = False
+    client.px["TCS.NS"] = 102.5
+    eng.fast_tick(client)
+    assert "Live prices are updating again" in sent[-1]
+
+    # 5. Upstox login expires mid-session -> the auth alarm carries the login link
+    def expired(tickers):
+        raise upstox.UpstoxAuthError("expired")
+    client.ltp = expired
+    eng.fast_tick(client)
+    eng.health.check(clock["now"])
+    assert "Upstox not logged in" in sent[-1] and "api.upstox.com" in sent[-1]

@@ -2,6 +2,7 @@
 import logging
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -255,3 +256,40 @@ def test_refusal_pauses_all_requests_then_recovers(monkeypatch):
     c.s.get = lambda url, params=None, timeout=None: R(500)
     with pytest.raises(RuntimeError, match="last: HTTP 500"):
         c._get("/y", attempts=2)
+
+
+# ---------------------------------------------------------------- trade-outcome and relative labels
+def test_pick_trade_return_matches_the_pick_rules():
+    from src.features import pick_trade_return
+    idx = pd.DatetimeIndex(pd.to_datetime(["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06"]))
+    d = pd.DataFrame({"Open": [100, 100, 100, 100, 100], "High": [101, 102, 100.5, 102, 101],
+                      "Low": [99, 99.5, 98, 98, 99], "Close": [100, 101, 99, 101, 100.2],
+                      "atr": [2.0] * 5}, index=idx, dtype=float)
+    # ATR 2 x 0.6 = 1.2 intraday ATR: stop 1.2 below the open, target 1.8 above, cost 0.1%.
+    r = pick_trade_return(d, {"stop_atr_mult": 1.0, "target_atr_mult": 1.5, "intraday_atr_factor": 0.6,
+                              "cost_pct": 0.1}) * 100
+    assert abs(r.iloc[0] - (1.8 - 0.1)) < 1e-9          # next day high 102 >= 101.8: target
+    assert abs(r.iloc[1] - (-1.2 - 0.1)) < 1e-9         # next day low 98 <= 98.8: stop
+    assert abs(r.iloc[2] - (-1.2 - 0.1)) < 1e-9         # touched both: counted as the stop
+    assert abs(r.iloc[3] - (0.2 - 0.1)) < 1e-9          # neither: exit at the close
+    assert np.isnan(r.iloc[4])                           # no next session yet
+
+
+def test_intraday_label_is_beating_the_nifty(bars):
+    from src.features import INTRADAY_HORIZON, intraday_features
+    stock = bars("2026-11-04", [100 + 0.1 * i for i in range(75)])     # rises 0.1 per bar
+    nifty = bars("2026-11-04", [100 + 0.2 * i for i in range(75)])     # rises faster
+    f = intraday_features(stock, nifty)
+    row = f.iloc[40]
+    assert row["fwd_ret"] > 0 and row["rel_fwd_ret"] < 0 and row["target"] == 0.0   # up, but lagged the NIFTY
+    assert f["target"].iloc[-INTRADAY_HORIZON:].isna().all()                         # no 30-min future left
+
+
+def test_profit_metrics_rank_picks_per_day():
+    from src.model import _profit_metrics
+    days = pd.to_datetime(["2026-11-02"] * 3 + ["2026-11-03"] * 3)
+    oos = pd.DataFrame({"p": [0.9, 0.5, 0.1, 0.2, 0.8, 0.6], "r": [0.02, 0.0, -0.03, -0.01, 0.01, 0.0],
+                        "ticker": ["A", "B", "C", "A", "B", "C"], "fold": [0, 0, 0, 1, 1, 1]}, index=days)
+    m = _profit_metrics(oos, "daily", ["A", "B", "C"], top_n=1)
+    assert m["picks_trades"] == 2 and abs(m["picks_net_pct"] - 1.5) < 1e-9   # picked A (+2%) and B (+1%)
+    assert abs(m["all_net_pct"] - (-0.1667)) < 1e-3 and m["picks_win_rate"] == 1.0

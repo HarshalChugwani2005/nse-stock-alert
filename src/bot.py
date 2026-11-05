@@ -246,7 +246,7 @@ class CommandBot:
             age = (now_ist() - datetime.fromisoformat(st["updated"])).total_seconds()
             if row and age < 600:
                 chg = f"{row['day_chg_pct']:+.2f}%" if row.get("day_chg_pct") is not None else "n/a"
-                p = f" · P(up 30m) {row['p_up_30m'] * 100:.0f}%" if row.get("p_up_30m") is not None else ""
+                p = f" · P(beats NIFTY 30m) {row['p_up_30m'] * 100:.0f}%" if row.get("p_up_30m") is not None else ""
                 return (f"<b>{_short(t)}</b> ₹{row['price']:,.2f} ({chg})\n"
                         f"RSI(5m) {row['rsi']:.0f} · VWAP ₹{row['vwap']:,.2f}{p}")
         from .data import get_daily

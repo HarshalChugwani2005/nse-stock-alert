@@ -2,17 +2,22 @@
 
 Two LightGBM classifiers, pooled across the watchlist plus the training universe (NIFTY 200 by
 default, so ~10x more examples). They're judged on the watchlist stocks, which is what they're used on:
-  * daily    : P(next session closes above its open)  -> morning buy picks
-  * intraday : P(price higher 30 minutes from now)    -> live ML alerts
+  * daily    : P(the next session's pick trade makes money after costs)  -> morning buy picks
+               (buy at the open, the picks' stop/target, else exit at the close)
+  * intraday : P(the stock beats the NIFTY over the next 30 minutes)      -> live ML alerts
 
 Evaluation is walk-forward: the most recent 40% of history is cut into 4 consecutive
 folds; each fold is predicted by a model trained only on data before it (with a gap).
 All out-of-sample predictions are pooled for the headline metrics, and the per-fold
-AUCs show how stable any edge is.
+numbers show how stable any edge is.
 
-A retrained model only replaces the current one if its walk-forward AUC is not worse
-(within a small tolerance). Otherwise the old model stays and the candidate's
-metrics are saved next to it for inspection.
+What counts is money, not AUC:
+  * daily    : the average net return (after costs) of the model's top-N picks per day on your
+               watchlist, compared with taking every watchlist stock ("picks_net_pct" vs "all_net_pct")
+  * intraday : how much the stocks it ranks in its top 20% at each moment beat the NIFTY over the
+               next 30 minutes ("top_rel_pct")
+A retrained model only replaces the current one if that number is not worse (within a small
+tolerance). Otherwise the old model stays and the candidate's metrics are saved next to it.
 """
 from __future__ import annotations
 
@@ -34,8 +39,9 @@ log = logging.getLogger(__name__)
 PARAMS = dict(n_estimators=400, learning_rate=0.03, num_leaves=15, min_child_samples=100,
               subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0,
               random_state=42, verbose=-1)
-EVAL_METHOD = "walk_forward_v1"
-PROMOTE_TOLERANCE = 0.005  # accept a new model unless its AUC is this much worse
+EVAL_METHOD = "walk_forward_v2_profit"
+# Accept a new model unless its profit metric is this much worse (percentage points per trade).
+PROMOTE_TOLERANCE = {"daily": 0.02, "intraday": 0.002}
 TRAIN_STAMP = MODEL_DIR / "last_train.json"
 
 
@@ -56,8 +62,56 @@ def edge_auc(metrics: dict | None) -> float | None:
     return float(v) if v is not None and not np.isnan(v) else float(metrics.get("auc", float("nan")))
 
 
+def profit_score(metrics: dict | None) -> float | None:
+    """The number that decides promotion and the picks' edge: daily = net % per pick on your
+    watchlist, intraday = how much its top-ranked stocks beat the NIFTY (% per 30 minutes)."""
+    if not metrics:
+        return None
+    for k in ("picks_net_pct", "top_rel_pct_watchlist", "top_rel_pct"):
+        v = metrics.get(k)
+        if v is not None and not (isinstance(v, float) and np.isnan(v)):
+            return float(v)
+    return None
+
+
+def _profit_metrics(oos: pd.DataFrame, kind: str, focus: list[str] | None, top_n: int) -> dict:
+    """oos: out-of-sample rows with p (prediction), r (realised return), ticker; index = time."""
+    out: dict = {}
+    if oos.empty:
+        return out
+    if kind == "daily":
+        # Picks are made from your watchlist: the model's top_n per day, one trade each.
+        w = oos[oos["ticker"].isin(focus)] if focus else oos
+        if w.empty:
+            return out
+        day = pd.Index(w.index).normalize() if hasattr(w.index, "normalize") else w.index
+        w = w.assign(_day=day)
+        picks = w.sort_values("p", ascending=False).groupby("_day").head(top_n)
+        out.update({"picks_net_pct": round(float(picks["r"].mean() * 100), 4),
+                    "picks_win_rate": round(float((picks["r"] > 0).mean()), 4),
+                    "picks_trades": int(len(picks)), "picks_days": int(picks["_day"].nunique()),
+                    "all_net_pct": round(float(w["r"].mean() * 100), 4),
+                    "top_n": int(top_n)})
+        by_fold = picks.groupby("fold")["r"].mean() * 100
+        out["picks_net_pct_by_fold"] = [round(float(v), 4) for v in by_fold.values]
+    else:
+        # At each moment, rank the stocks; the top 20% should beat the NIFTY (r = relative return).
+        def top_mean(frame):
+            t = frame.groupby(level=0)["p"].transform(lambda s: s >= s.quantile(0.8) if len(s) >= 5 else s > 2)
+            sel = frame[t.astype(bool)]
+            return float(sel["r"].mean() * 100) if len(sel) else float("nan")
+        out["top_rel_pct"] = round(top_mean(oos), 5)
+        out["all_rel_pct"] = round(float(oos["r"].mean() * 100), 5)
+        if focus:
+            w = oos[oos["ticker"].isin(focus)]
+            if len(w) >= 200:
+                out["top_rel_pct_watchlist"] = round(top_mean(w), 5)
+        out["top_rel_pct_by_fold"] = [round(top_mean(g), 5) for _, g in oos.groupby("fold")]
+    return out
+
+
 def _evaluate(df: pd.DataFrame, feats: list[str], ret_col: str, test_frac=0.4, folds=4, gap=8,
-              focus: list[str] | None = None) -> dict:
+              focus: list[str] | None = None, kind: str = "daily", top_n: int = 5) -> dict:
     # gap (in timestamps) must exceed the label horizon: intraday labels look 6 bars ahead.
     times = np.sort(df.index.unique())
     start = int(len(times) * (1 - test_frac))
@@ -104,6 +158,7 @@ def _evaluate(df: pd.DataFrame, feats: list[str], ret_col: str, test_frac=0.4, f
                      "universe_size": len(tickers)}
     return {
         **extra,
+        **_profit_metrics(oos, kind, focus, top_n),
         "eval_method": EVAL_METHOD,
         "train_rows": int((df.index < times[bounds[0]]).sum()), "test_rows": int(len(oos)),
         "test_period": f"{pd.Timestamp(oos.index.min()):%Y-%m-%d} to {pd.Timestamp(oos.index.max()):%Y-%m-%d}",
@@ -122,13 +177,14 @@ def _evaluate(df: pd.DataFrame, feats: list[str], ret_col: str, test_frac=0.4, f
     }
 
 
-def build_daily_dataset(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None) -> pd.DataFrame:
+def build_daily_dataset(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None,
+                        trade: dict | None = None) -> pd.DataFrame:
     frames = []
     for t, df in daily.items():
         if len(df) < 260:
             log.warning("Skipping %s: only %d daily bars", t, len(df))
             continue
-        f = daily_features(df, mkt).iloc[200:]  # warm-up for EMA200
+        f = daily_features(df, mkt, trade).iloc[200:]  # warm-up for EMA200
         f["ticker"] = t
         frames.append(f)
     if not frames:
@@ -138,7 +194,7 @@ def build_daily_dataset(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None
 
 def build_intraday_dataset(intra: dict[str, pd.DataFrame], mkt: pd.DataFrame | None = None) -> pd.DataFrame:
     frames = []
-    keep = INTRADAY_FEATURES + ["target", "fwd_ret"]
+    keep = INTRADAY_FEATURES + ["target", "fwd_ret", "rel_fwd_ret"]
     for t, df in intra.items():
         if len(df) < 500:
             log.warning("Skipping %s: only %d intraday bars", t, len(df))
@@ -160,21 +216,27 @@ def _should_promote(name: str, new: dict) -> tuple[bool, str]:
         return True, "current model was evaluated with an older method"
     changed = set(cur.get("features", [])) != set(new.get("features", []))
     # A new feature set is NOT a reason to accept a worse model: it is held to the same bar.
-    # Compared on the watchlist stocks when available: a model trained on 200 stocks must beat
-    # the current one on the stocks you actually trade, not on an easier/different test set.
-    new_auc, old_auc = edge_auc(new), edge_auc(old)
-    where = " on your watchlist stocks" if new.get("auc_watchlist") is not None else ""
-    if new_auc is None or np.isnan(new_auc):
-        return False, "new AUC undefined"
+    # Judged on money (see profit_score), on the watchlist stocks when available: a model trained
+    # on 200 stocks must do better on the stocks you actually trade.
+    new_s, old_s = profit_score(new), profit_score(old)
+    what = "net return per pick" if name == "daily" else "top-20% return vs NIFTY"
+    if new_s is None:
+        return False, f"new {what} undefined"
     note = " (new feature set)" if changed else ""
-    if new_auc >= old_auc - PROMOTE_TOLERANCE:
-        return True, f"AUC{where} {new_auc:.4f} vs current {old_auc:.4f}{note}"
-    return False, f"AUC{where} {new_auc:.4f} is worse than current {old_auc:.4f}{note}"
+    if old_s is None:
+        return True, f"{what} {new_s:+.4f}% (current model has no profit metric){note}"
+    tol = PROMOTE_TOLERANCE.get(name, 0.01) if isinstance(PROMOTE_TOLERANCE, dict) else PROMOTE_TOLERANCE
+    if new_s >= old_s - tol:
+        return True, f"{what} {new_s:+.4f}% vs current {old_s:+.4f}%{note}"
+    return False, f"{what} {new_s:+.4f}% is worse than current {old_s:+.4f}%{note}"
 
 
-def train(name: str, data: pd.DataFrame, feats: list[str], ret_col: str, focus: list[str] | None = None) -> dict:
+def train(name: str, data: pd.DataFrame, feats: list[str], ret_col: str, focus: list[str] | None = None,
+          top_n: int = 5) -> dict:
     data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=feats + ["target", ret_col])
-    metrics = _evaluate(data, feats, ret_col, focus=focus)
+    metrics = _evaluate(data, feats, ret_col, focus=focus, kind=name, top_n=top_n)
+    metrics["label"] = ("pick trade profitable after costs" if name == "daily"
+                        else "beats the NIFTY over 30 minutes")
     model = _make_model().fit(data[feats], data["target"])  # refit on everything
     imp = sorted(zip(feats, model.feature_importances_.tolist()), key=lambda x: -x[1])
     metrics.update({
@@ -247,8 +309,9 @@ def train_all(cfg: dict) -> dict:
              cfg["history"]["daily_years"], len(tickers), idx)
     daily = get_daily(tickers + [idx], years=cfg["history"]["daily_years"])
     mkt = daily.pop(idx, None)
-    out = {"daily": train("daily", build_daily_dataset(daily, mkt), DAILY_FEATURES, "next_intraday_ret",
-                          focus=wl)}
+    from .features import trade_params
+    out = {"daily": train("daily", build_daily_dataset(daily, mkt, trade_params(cfg)), DAILY_FEATURES,
+                          "trade_net_ret", focus=wl, top_n=int(cfg["daily_picks"].get("top_n", 5)))}
 
     sessions = int(cfg["history"]["intraday_days"])
     log.info("Loading %d sessions of %s bars for %d stocks + %s (archive + new downloads) ...",
@@ -257,7 +320,7 @@ def train_all(cfg: dict) -> dict:
     mkt_i = full.pop(idx, None)
     n_days = len({d for df in full.values() for d in df.index.date})
     log.info("Intraday training set: %d sessions", n_days)
-    out["intraday"] = train("intraday", build_intraday_dataset(full, mkt_i), INTRADAY_FEATURES, "fwd_ret",
+    out["intraday"] = train("intraday", build_intraday_dataset(full, mkt_i), INTRADAY_FEATURES, "rel_fwd_ret",
                             focus=wl)
     TRAIN_STAMP.write_text(json.dumps({"at": datetime.now().isoformat(timespec="seconds")}))
     return out

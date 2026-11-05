@@ -26,7 +26,8 @@ INTRADAY_FEATURES = [
 INTRADAY_HORIZON = 6  # bars -> 30 minutes on 5-minute data
 
 
-def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.DataFrame:
+def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None, trade: dict | None = None) -> pd.DataFrame:
+    """trade: stop/target/cost settings for the training label (see trade_params)."""
     d = add_all(df)
     c = d["Close"]
     for n in (1, 3, 5, 10, 20):
@@ -48,12 +49,40 @@ def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.Data
         d["rel_ret5"] = d["ret5"] - d["mkt_ret5"]
     else:
         d["mkt_ret1"] = d["mkt_ret5"] = d["mkt_dist_ema50"] = d["rel_ret5"] = 0.0
-    # Target: does the NEXT session close above its own open? (an intraday-long day)
     nxt_open, nxt_close = d["Open"].shift(-1), d["Close"].shift(-1)
-    d["target"] = (nxt_close > nxt_open).astype(float)
-    d.loc[nxt_close.isna(), "target"] = np.nan
     d["next_intraday_ret"] = nxt_close / nxt_open - 1
+    # Target: would the NEXT session's pick trade have made money after costs? Same rules as the
+    # daily picks: buy at the open, stop/target from today's ATR, otherwise exit at the close.
+    d["trade_net_ret"] = pick_trade_return(d, trade)
+    d["target"] = (d["trade_net_ret"] > 0).astype(float)
+    d.loc[d["trade_net_ret"].isna(), "target"] = np.nan
     return d
+
+
+# Defaults match daily_picks (stop/target in intraday ATR) and tracking.cost_pct.
+TRADE_DEFAULTS = {"stop_atr_mult": 1.0, "target_atr_mult": 1.5, "intraday_atr_factor": 0.6, "cost_pct": 0.1}
+
+
+def trade_params(cfg: dict) -> dict:
+    dp = cfg.get("daily_picks") or {}
+    return {**TRADE_DEFAULTS, **{k: float(dp[k]) for k in ("stop_atr_mult", "target_atr_mult",
+                                                            "intraday_atr_factor") if k in dp},
+            "cost_pct": float((cfg.get("tracking") or {}).get("cost_pct", TRADE_DEFAULTS["cost_pct"]))}
+
+
+def pick_trade_return(d: pd.DataFrame, trade: dict | None = None) -> pd.Series:
+    """Net return of a long trade taken at the next session's open (row t's ATR sizes it).
+    Daily bars don't show whether the stop or the target came first, so a day that touches
+    both counts as a stop (the conservative choice)."""
+    tp = {**TRADE_DEFAULTS, **(trade or {})}
+    atr_i = d["atr"] * tp["intraday_atr_factor"]
+    o1, h1, l1, c1 = (d[k].shift(-1) for k in ("Open", "High", "Low", "Close"))
+    stop_px = o1 - tp["stop_atr_mult"] * atr_i
+    tgt_px = o1 + tp["target_atr_mult"] * atr_i
+    gross = np.where(l1 <= stop_px, stop_px / o1 - 1,
+                     np.where(h1 >= tgt_px, tgt_px / o1 - 1, c1 / o1 - 1))
+    out = pd.Series(gross - tp["cost_pct"] / 100, index=d.index)
+    return out.where(o1.notna() & c1.notna() & atr_i.notna())
 
 
 def intraday_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -88,9 +117,17 @@ def intraday_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None) -> pd.D
     else:
         d["mkt_r6"] = d["mkt_day_ret"] = np.nan  # LightGBM handles missing values
     d["rel_r6"] = d["r6"] - d["mkt_r6"]
-    # Target: close 30 minutes later (same day only) higher than now
+    # Target: does the stock BEAT THE MARKET (NIFTY) over the next 30 minutes (same day only)?
+    # Removing the market's own move leaves the part a stock-level model can actually learn.
     fut = g.shift(-INTRADAY_HORIZON)
     d["fwd_ret"] = fut / c - 1
-    d["target"] = (d["fwd_ret"] > 0).astype(float)
-    d.loc[fut.isna(), "target"] = np.nan
+    if mkt is not None and not mkt.empty:
+        mfut = m.groupby(mday).shift(-INTRADAY_HORIZON)
+        d["mkt_fwd_ret"] = mfut / m - 1
+        d["rel_fwd_ret"] = d["fwd_ret"] - d["mkt_fwd_ret"]
+    else:  # no index bars: fall back to the plain direction
+        d["mkt_fwd_ret"] = np.nan
+        d["rel_fwd_ret"] = d["fwd_ret"]
+    d["target"] = (d["rel_fwd_ret"] > 0).astype(float)
+    d.loc[d["rel_fwd_ret"].isna(), "target"] = np.nan
     return d

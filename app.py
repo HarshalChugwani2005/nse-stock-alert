@@ -122,13 +122,25 @@ def main():
             print(f"\n=== {name} model (walk-forward test on unseen period {m['test_period']}) ===")
             print(f"  {'REPLACED current model' if m.get('promoted') else 'KEPT current model'}: "
                   f"{m.get('promotion_reason', '')}")
+            print(f"  label: {m.get('label', '?')}")
+            if m.get("picks_net_pct") is not None:
+                print(f"  MONEY: top {m['top_n']} picks/day on your watchlist averaged {m['picks_net_pct']:+.3f}% "
+                      f"per trade after costs (win rate {m['picks_win_rate'] * 100:.0f}%, {m['picks_trades']} trades)"
+                      f" vs {m['all_net_pct']:+.3f}% for all watchlist stocks")
+                print("  per test period: " + ", ".join(f"{v:+.3f}%" for v in m.get("picks_net_pct_by_fold", [])))
+            if m.get("top_rel_pct") is not None:
+                wl = (f" | watchlist {m['top_rel_pct_watchlist']:+.4f}%"
+                      if m.get("top_rel_pct_watchlist") is not None else "")
+                print(f"  MONEY: its top-20% stocks beat the NIFTY by {m['top_rel_pct']:+.4f}% per 30 min{wl}"
+                      f" (all stocks {m['all_rel_pct']:+.4f}%)")
+                print("  per test period: " + ", ".join(f"{v:+.4f}%" for v in m.get("top_rel_pct_by_fold", [])))
             if m.get("folds"):
                 print("  per-fold AUC: " + ", ".join(f"{f['auc']:.3f}" for f in m["folds"]))
             print(f"  accuracy {m['accuracy']:.3f}  vs always-guess-majority {m['baseline_accuracy']:.3f}")
             print(f"  AUC {m['auc']:.3f}  (0.50 = no skill)")
             if m.get("auc_watchlist") is not None:
                 print(f"  AUC on your watchlist stocks {m['auc_watchlist']:.3f}  (trained on {m['universe_size']} "
-                      f"stocks; this is the number used for promotion, picks and ML alerts)")
+                      f"stocks; used for the ML-alert gate)")
             print(f"  'up' rate: top-20% predictions {m['up_rate_top20pct']:.3f} | all {m['up_rate_all']:.3f}"
                   f" | bottom-20% {m['up_rate_bottom20pct']:.3f}")
             print(f"  avg return: top-20% {m['avg_ret_top20pct_pct']:+.3f}% | all {m['avg_ret_all_pct']:+.3f}%"

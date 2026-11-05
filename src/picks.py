@@ -130,15 +130,29 @@ def compute_picks(cfg: dict, daily: dict, mkt: pd.DataFrame | None,
 
 
 def model_edge(metrics: dict | None, cfg: dict) -> tuple[bool, str]:
-    """Has the daily model shown any out-of-sample skill? Returns (ok, explanation)."""
-    min_auc = float(cfg["daily_picks"].get("min_test_auc", 0.52))
+    """Would the model's picks have made money in the walk-forward test? Returns (ok, explanation).
+    Needs: its top picks' average net return (after costs) >= min_edge_net_pct AND better than
+    simply taking every watchlist stock. Models from before the profit test fall back to AUC."""
+    dp = cfg["daily_picks"]
     if not metrics:
         return False, "no model metrics"
-    auc = mdl.edge_auc(metrics) or 0.0
-    where = " on your watchlist" if metrics.get("auc_watchlist") is not None else ""
-    if not auc >= min_auc:
-        return False, f"daily model test AUC{where} {auc:.3f} is below {min_auc:.2f}"
-    return True, f"daily model test AUC{where} {auc:.3f}"
+    net = metrics.get("picks_net_pct")
+    if net is None:  # older model: AUC rule
+        min_auc = float(dp.get("min_test_auc", 0.52))
+        auc = mdl.edge_auc(metrics) or 0.0
+        if not auc >= min_auc:
+            return False, f"daily model test AUC {auc:.3f} is below {min_auc:.2f}"
+        return True, f"daily model test AUC {auc:.3f}"
+    base = metrics.get("all_net_pct")
+    min_net = float(dp.get("min_edge_net_pct", 0.0))
+    detail = (f"in the walk-forward test its top {metrics.get('top_n', 5)} picks averaged {net:+.3f}% "
+              f"per trade after costs (win rate {metrics.get('picks_win_rate', 0) * 100:.0f}%, "
+              f"{metrics.get('picks_trades', 0)} trades) vs {base:+.3f}% for all watchlist stocks")
+    if net < min_net:
+        return False, f"{detail}; needs ≥ {min_net:+.2f}%"
+    if base is not None and net <= base:
+        return False, f"{detail}; no better than picking at random"
+    return True, detail
 
 
 def format_picks(picks: list[dict], metrics: dict | None = None, *, when=None, session=None,
@@ -163,7 +177,7 @@ def format_picks(picks: list[dict], metrics: dict | None = None, *, when=None, s
                      f"watchlist (trend, VWAP, RSI filters), not as predictions.")
     entry_label = "Entry" if live else "Ref"
     for i, p in enumerate(picks, 1):
-        extra = f", 30-min P(up) {p['p30'] * 100:.0f}%" if p.get("p30") is not None else ""
+        extra = f", P(beats NIFTY 30m) {p['p30'] * 100:.0f}%" if p.get("p30") is not None else ""
         lines.append(f"{i}. <b>{p['ticker'].replace('.NS', '')}</b>  score {p['score'] * 100:.0f}%{extra}\n"
                      f"   {entry_label} ₹{p['entry']:,.2f} | SL ₹{p['stop']:,.2f} | "
                      f"Target ₹{p['target']:,.2f}")

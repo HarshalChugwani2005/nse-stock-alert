@@ -151,7 +151,8 @@ DEFAULTS = {
     # BUY / SELL / AVOID call per stock (dashboard, alerts, /verdict).
     "verdict": {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
                 "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
-    "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True},
+    # Picks need a proven edge: top picks' net return per trade (walk-forward, after costs) >= this %.
+    "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True, "min_edge_net_pct": 0.0},
     "signals": {
         "quiet_after_open_minutes": 15,
         "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},

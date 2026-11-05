@@ -79,13 +79,14 @@ def test_walk_forward_finds_real_signal_and_reports_folds():
 
 
 def test_promotion_rule(monkeypatch):
-    cur = {"metrics": {"eval_method": model.EVAL_METHOD, "auc": 0.55}, "features": ["a"]}
+    cur = {"metrics": {"eval_method": model.EVAL_METHOD, "picks_net_pct": 0.10}, "features": ["a"]}
     monkeypatch.setattr(model, "load", lambda name: cur)
-    assert model._should_promote("x", {"auc": 0.552, "features": ["a"]})[0]
-    assert model._should_promote("x", {"auc": 0.546, "features": ["a"]})[0]     # within tolerance
-    assert not model._should_promote("x", {"auc": 0.53, "features": ["a"]})[0]
-    assert not model._should_promote("x", {"auc": 0.50, "features": ["b"]})[0]  # new features, but worse
-    ok, why = model._should_promote("x", {"auc": 0.56, "features": ["b"]})
-    assert ok and "new feature set" in why                                        # new features and as good
+    assert model._should_promote("daily", {"picks_net_pct": 0.11, "features": ["a"]})[0]
+    assert model._should_promote("daily", {"picks_net_pct": 0.085, "features": ["a"]})[0]  # within tolerance
+    assert not model._should_promote("daily", {"picks_net_pct": 0.05, "features": ["a"]})[0]
+    assert not model._should_promote("daily", {"picks_net_pct": 0.0, "features": ["b"]})[0]  # new features, worse
+    ok, why = model._should_promote("daily", {"picks_net_pct": 0.12, "features": ["b"]})
+    assert ok and "new feature set" in why                                           # new features and as good
+    assert not model._should_promote("daily", {"auc": 0.6, "features": ["a"]})[0]    # no profit metric
     cur["metrics"]["eval_method"] = "old"
-    assert model._should_promote("x", {"auc": 0.50, "features": ["a"]})[0]     # old method: always replace
+    assert model._should_promote("daily", {"picks_net_pct": -1.0, "features": ["a"]})[0]  # old method: replace

@@ -149,7 +149,7 @@ def _rows_from_snapshot(snap: dict) -> list[dict]:
                      "Why": ", ".join(v.get("reasons") or []),
                      "Price ₹": r["price"], "Day %": r.get("day_chg_pct"),
                      "vs VWAP %": (r["price"] / r["vwap"] - 1) * 100 if r.get("vwap") else np.nan,
-                     "RSI (5m)": r["rsi"], "Vol ×avg": r.get("vol_ratio"), "P(up 30m)": r.get("p_up_30m"),
+                     "RSI (5m)": r["rsi"], "Vol ×avg": r.get("vol_ratio"), "P(beats NIFTY 30m)": r.get("p_up_30m"),
                      "Last bar": pd.Timestamp(r["bar_time"]).strftime("%d %b %H:%M"),
                      "Signals now": " · ".join(r.get("signals") or [])})
     return rows
@@ -185,7 +185,7 @@ def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
                      "SL ₹": v["stop"], "Target ₹": v["target"], "Why": ", ".join(v["reasons"]),
                      "Price ₹": n["Close"], "Day %": (n["Close"] / prev - 1) * 100,
                      "vs VWAP %": n["dist_vwap"] * 100, "RSI (5m)": n["rsi"],
-                     "Vol ×avg": n["vol_ratio"], "P(up 30m)": p, "Last bar": n.name.strftime("%d %b %H:%M")})
+                     "Vol ×avg": n["vol_ratio"], "P(beats NIFTY 30m)": p, "Last bar": n.name.strftime("%d %b %H:%M")})
     return rows
 
 
@@ -242,7 +242,7 @@ def live_table():
             "vs VWAP %": st.column_config.NumberColumn(format="%+.2f"),
             "RSI (5m)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f"),
             "Vol ×avg": st.column_config.NumberColumn(format="%.1f"),
-            "P(up 30m)": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f"),
+            "P(beats NIFTY 30m)": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f"),
         })
 
 
@@ -419,7 +419,7 @@ with tab_picks:
             pt["Stock"] = pt["ticker"].map(short)
             pt["R:R"] = (pt["target"] - pt["entry"]) / (pt["entry"] - pt["stop"])
             st.dataframe(pt[["Stock", "score", "prob", "p30", "entry", "stop", "target", "R:R", "gap_pct"]]
-                         .rename(columns={"score": "Score", "prob": "P(green day)", "p30": "P(up 30m)",
+                         .rename(columns={"score": "Score", "prob": "P(profitable pick)", "p30": "P(beats NIFTY 30m)",
                                           "entry": "Entry ₹", "stop": "Stop ₹", "target": "Target ₹",
                                           "gap_pct": "Gap %"}),
                          hide_index=True, width="stretch")
@@ -500,16 +500,17 @@ with tab_alerts:
 # ---------------------------------------------------------------- model
 with tab_model:
     st.caption("Walk-forward test: the most recent 40% of history is split into 4 periods, and each is "
-               "predicted by a model trained only on data before it. AUC 0.50 means no skill; short-term "
-               "direction is hard, so 0.52–0.56 is realistic. A retrained model only replaces the current one "
-               "if it isn't worse.")
+               "predicted by a model trained only on data before it. Models are judged on money: the daily "
+               "model by what its top picks would have earned after costs, the intraday model by how much "
+               "its top-ranked stocks beat the NIFTY. A retrained model only replaces the current one if that "
+               "isn't worse. AUC (0.50 = no skill) is shown for reference.")
     from src.store import archive_summary
     _arch = archive_summary(cfg["history"]["intraday_interval"])
     if _arch["sessions"]:
         st.caption(f"Local intraday archive: {_arch['sessions']} sessions ({_arch['first']} to {_arch['last']}) "
                    f"for {_arch['tickers']} stocks – grows every trading day.")
-    for name, label in (("daily", "Daily model — P(next session closes above its open)"),
-                        ("intraday", "Intraday model — P(price higher in 30 min)")):
+    for name, label in (("daily", "Daily model — P(the pick trade makes money after costs)"),
+                        ("intraday", "Intraday model — P(the stock beats the NIFTY over 30 min)")):
         p = MODEL_DIR / f"{name}_metrics.json"
         st.markdown(f"**{label}**")
         if not p.exists():
@@ -528,6 +529,19 @@ with tab_model:
                     f"{(m['up_rate_top20pct'] - m['up_rate_all']) * 100:+.1f} pts vs all")
         k[3].metric("Avg return, top 20%", f"{m['avg_ret_top20pct_pct']:+.3f}%",
                     f"all: {m['avg_ret_all_pct']:+.3f}%", delta_color="off")
+        if m.get("picks_net_pct") is not None:
+            q = st.columns(3)
+            q[0].metric(f"Top {m['top_n']} picks/day: net per trade", f"{m['picks_net_pct']:+.3f}%",
+                        f"{m['picks_net_pct'] - m['all_net_pct']:+.3f} pts vs all watchlist stocks")
+            q[1].metric("Pick win rate", f"{m['picks_win_rate'] * 100:.0f}%", f"{m['picks_trades']} test trades",
+                        delta_color="off")
+            q[2].metric("All watchlist stocks: net per trade", f"{m['all_net_pct']:+.3f}%", delta_color="off")
+        if m.get("top_rel_pct") is not None:
+            q = st.columns(2)
+            q[0].metric("Top 20%: beat the NIFTY by (per 30 min)", f"{m['top_rel_pct']:+.4f}%",
+                        f"all stocks {m['all_rel_pct']:+.4f}%", delta_color="off")
+            if m.get("top_rel_pct_watchlist") is not None:
+                q[1].metric("Same, on your watchlist", f"{m['top_rel_pct_watchlist']:+.4f}%")
         st.caption(f"Test period {m['test_period']} · {m['test_rows']:,} test rows · trained {m['trained_at']}")
         if m.get("folds"):
             st.write("AUC per test period: " + " · ".join(
@@ -686,8 +700,8 @@ with tab_settings:
         dp["stop_atr_mult"] = c2.number_input("Stop = entry − k × ATR", 0.2, 5.0, float(dp["stop_atr_mult"]), 0.1)
         dp["target_atr_mult"] = c3.number_input("Target = entry + k × ATR", 0.2, 10.0, float(dp["target_atr_mult"]), 0.1)
         c1, c2, c3 = st.columns(3)
-        dp["min_test_auc"] = c1.slider("Model counts as having an edge at test AUC ≥", 0.50, 0.60,
-                                       float(dp.get("min_test_auc", 0.52)), 0.005)
+        dp["min_edge_net_pct"] = c1.slider("Model has an edge if its test picks earned ≥ (% per trade, "
+                                           "after costs)", -0.2, 0.5, float(dp.get("min_edge_net_pct", 0.0)), 0.01)
         dp["require_model_edge"] = c2.toggle("Only send picks when the model has an edge",
                                              bool(dp.get("require_model_edge", False)),
                                              help="Off: picks are sent with a warning when the model shows no edge.")

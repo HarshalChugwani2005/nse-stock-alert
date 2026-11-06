@@ -419,7 +419,7 @@ with tab_picks:
             pt["Stock"] = pt["ticker"].map(short)
             pt["R:R"] = (pt["target"] - pt["entry"]) / (pt["entry"] - pt["stop"])
             st.dataframe(pt[["Stock", "score", "prob", "p30", "entry", "stop", "target", "R:R", "gap_pct"]]
-                         .rename(columns={"score": "Score", "prob": "P(profitable pick)", "p30": "P(beats NIFTY 30m)",
+                         .rename(columns={"score": "Score", "prob": "P(beats median stock)", "p30": "P(beats NIFTY 30m)",
                                           "entry": "Entry ₹", "stop": "Stop ₹", "target": "Target ₹",
                                           "gap_pct": "Gap %"}),
                          hide_index=True, width="stretch")

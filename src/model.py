@@ -33,7 +33,8 @@ from lightgbm import LGBMClassifier
 from sklearn.metrics import accuracy_score, roc_auc_score
 
 from .config import MODEL_DIR
-from .features import DAILY_FEATURES, INTRADAY_FEATURES, daily_features, intraday_features
+from .features import (DAILY_MODEL_FEATURES, INTRADAY_FEATURES, add_cross_sectional, daily_features,
+                       intraday_features, relative_label)
 
 log = logging.getLogger(__name__)
 
@@ -179,18 +180,23 @@ def _evaluate(df: pd.DataFrame, feats: list[str], ret_col: str, test_frac=0.4, f
 
 
 def build_daily_dataset(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None,
-                        trade: dict | None = None) -> pd.DataFrame:
+                        trade: dict | None = None, sectors: dict[str, str] | None = None) -> pd.DataFrame:
+    from .features import DAILY_FEATURES
+    keep = DAILY_FEATURES + ["trade_net_ret"]
     frames = []
     for t, df in daily.items():
         if len(df) < 260:
             log.warning("Skipping %s: only %d daily bars", t, len(df))
             continue
-        f = daily_features(df, mkt, trade).iloc[200:]  # warm-up for EMA200
+        f = daily_features(df, mkt, trade).iloc[200:][keep].astype("float32")  # warm-up for EMA200
         f["ticker"] = t
         frames.append(f)
     if not frames:
         raise RuntimeError("No usable daily data to train on.")
-    return pd.concat(frames).sort_index()
+    panel = pd.concat(frames).sort_index()
+    add_cross_sectional(panel, sectors)
+    panel["target"] = relative_label(panel)  # beat the day's median stock, not "made money"
+    return panel
 
 
 def build_intraday_dataset(intra: dict[str, pd.DataFrame], mkt: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -243,7 +249,7 @@ def train(name: str, data: pd.DataFrame, feats: list[str], ret_col: str, focus: 
     del ok
     log.info("%s: %d training rows, walk-forward test ...", name, len(data))
     metrics = _evaluate(data, feats, ret_col, focus=focus, kind=name, top_n=top_n)
-    metrics["label"] = ("pick trade profitable after costs" if name == "daily"
+    metrics["label"] = ("pick trade beats the day's median stock" if name == "daily"
                         else "beats the NIFTY over 30 minutes")
     log.info("%s: refitting on all rows ...", name)
     model = _make_model().fit(data[feats], data["target"])  # refit on everything
@@ -307,6 +313,19 @@ def training_tickers(cfg: dict) -> list[str]:
     return list(dict.fromkeys(wl + extra))
 
 
+def sector_map(cfg: dict) -> dict[str, str]:
+    """{ticker: industry} from the training universe's constituent list (empty if unavailable)."""
+    uni = str((cfg.get("training") or {}).get("universe", "nifty200")).lower()
+    if uni in ("", "none", "watchlist"):
+        uni = "nifty200"
+    from .scanner import load_universe
+    try:
+        return {u["ticker"]: str(u.get("industry") or "other") for u in load_universe(uni)}
+    except Exception as e:
+        log.warning("No sector list (%s); sector-relative features fall back to the whole universe.", e)
+        return {}
+
+
 def train_all(cfg: dict) -> dict:
     from .data import get_daily, get_intraday_history
 
@@ -319,7 +338,8 @@ def train_all(cfg: dict) -> dict:
     daily = get_daily(tickers + [idx], years=cfg["history"]["daily_years"])
     mkt = daily.pop(idx, None)
     from .features import trade_params
-    out = {"daily": train("daily", build_daily_dataset(daily, mkt, trade_params(cfg)), DAILY_FEATURES,
+    out = {"daily": train("daily", build_daily_dataset(daily, mkt, trade_params(cfg), sector_map(cfg)),
+                          DAILY_MODEL_FEATURES,
                           "trade_net_ret", focus=wl, top_n=int(cfg["daily_picks"].get("top_n", 5)))}
     del daily, mkt
     gc.collect()

@@ -15,7 +15,15 @@ DAILY_FEATURES = [
     "rsi", "macd_hist_n", "dist_ema20", "dist_ema50", "dist_ema200",
     "bb_pctb", "atr_pct", "vol_ratio", "range_pct", "gap_pct",
     "close_pos", "dow", "mkt_ret1", "mkt_ret5", "mkt_dist_ema50", "rel_ret5",
+    # volatility-adjusted momentum, 52-week range, volume trend
+    "ret5_atr", "ret20_atr", "dist_hi252", "dist_lo252", "vol_trend",
 ]
+
+# Cross-sectional: each stock against every stock in the universe on the same day.
+# Percentile ranks (0..1) of these columns, plus return relative to the stock's sector.
+XS_BASE = ["ret1", "ret5", "ret20", "ret5_atr", "vol_ratio", "atr_pct", "dist_ema50", "rsi", "dist_hi252"]
+XS_FEATURES = [f"xs_{c}" for c in XS_BASE] + ["sec_rel_ret5", "sec_rel_ret20"]
+DAILY_MODEL_FEATURES = DAILY_FEATURES + XS_FEATURES
 
 INTRADAY_FEATURES = [
     "r1", "r3", "r6", "r12", "rsi", "macd_hist_n", "dist_vwap", "dist_ema21",
@@ -40,7 +48,13 @@ def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None, trade: dic
     d["range_pct"] = (d["High"] - d["Low"]) / c
     d["gap_pct"] = d["Open"] / c.shift() - 1
     d["close_pos"] = (c - d["Low"]) / (d["High"] - d["Low"]).replace(0, np.nan)
-    d["dow"] = d.index.dayofweek
+    d["dow"] = d.index.day_of_week
+    atr_pct = d["atr_pct"].replace(0, np.nan)
+    d["ret5_atr"] = d["ret5"] / atr_pct
+    d["ret20_atr"] = d["ret20"] / atr_pct
+    d["dist_hi252"] = c / c.rolling(252, min_periods=200).max() - 1
+    d["dist_lo252"] = c / c.rolling(252, min_periods=200).min() - 1
+    d["vol_trend"] = d["Volume"].rolling(5).mean() / d["Volume"].rolling(20).mean().replace(0, np.nan)
     if mkt is not None and not mkt.empty:
         m = mkt["Close"].reindex(d.index).ffill()
         d["mkt_ret1"] = m.pct_change()
@@ -57,6 +71,29 @@ def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None, trade: dic
     d["target"] = (d["trade_net_ret"] > 0).astype(float)
     d.loc[d["trade_net_ret"].isna(), "target"] = np.nan
     return d
+
+
+def add_cross_sectional(panel: pd.DataFrame, sectors: dict[str, str] | None = None) -> pd.DataFrame:
+    """panel: daily feature rows of many stocks (index = date, a "ticker" column).
+    Adds XS_FEATURES in place: same-day percentile ranks and sector-relative returns.
+    Uses only same-day values of already leak-free features, so it adds no look-ahead."""
+    day = panel.index
+    g = panel.groupby(level=0)
+    for col in XS_BASE:
+        panel[f"xs_{col}"] = g[col].rank(pct=True)
+    sec = panel["ticker"].astype(str).map(sectors or {}).fillna("other")
+    for n in (5, 20):
+        col = f"ret{n}"
+        panel[f"sec_rel_ret{n}"] = panel[col] - panel[col].groupby([day, sec.values]).transform("mean")
+    return panel
+
+
+def relative_label(panel: pd.DataFrame, ret_col: str = "trade_net_ret") -> pd.Series:
+    """1 when the stock's next-session pick trade beats the median stock's that day, else 0.
+    Market-wide moves cancel out, so the model has to learn which stocks to pick."""
+    r = panel[ret_col]
+    excess = r - r.groupby(level=0).transform("median")
+    return (excess > 0).astype(float).where(r.notna())
 
 
 # Defaults match daily_picks (stop/target in intraday ATR) and tracking.cost_pct.

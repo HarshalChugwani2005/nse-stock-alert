@@ -52,3 +52,28 @@ def test_split_message_is_lossless():
     parts = alerts._split_message(text)
     assert len(parts) > 1 and all(len(p) <= alerts.TG_MAX_CHARS for p in parts)
     assert "\n".join(parts) == text
+
+
+def test_rejected_html_is_resent_as_plain_text(monkeypatch):
+    sent = []
+
+    class R:
+        def __init__(self, code, text=""):
+            self.status_code, self.text = code, text
+
+    def fake_post(url, data, timeout):
+        sent.append(data)
+        if "parse_mode" in data:
+            return R(400, '{"ok":false,"description":"Bad Request: can\'t parse entities: Unsupported start tag"}')
+        return R(200)
+
+    monkeypatch.setattr(alerts.requests, "post", fake_post)
+    assert alerts._post("tok", "chat", "<b>SELL</b> · EMA9 < EMA21 &amp; more") is True
+    assert len(sent) == 2 and "parse_mode" not in sent[1]
+    assert sent[1]["text"] == "SELL · EMA9 < EMA21 & more"
+
+
+def test_verdict_reasons_are_escaped():
+    from src.verdict import one_line
+    s = one_line({"action": "SELL", "score": -3, "reasons": ["EMA9 < EMA21"], "stop": None})
+    assert "EMA9 &lt; EMA21" in s

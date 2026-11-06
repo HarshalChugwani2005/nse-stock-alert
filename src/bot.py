@@ -5,6 +5,7 @@ told their own chat id (handy during setup) and nothing else.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -157,7 +158,7 @@ class CommandBot:
             self.reply(chat, handler(args))
         except Exception as e:
             log.exception("Command /%s failed", cmd)
-            self.reply(chat, f"/{cmd} failed: {e}")
+            self.reply(chat, f"/{html.escape(cmd)} failed: {html.escape(str(e))}")
 
     # ------------------------------------------------------------ commands (return reply text)
     def cmd_help(self, args):
@@ -329,7 +330,7 @@ class CommandBot:
         try:
             price = float(args[2].replace(",", "").lstrip("₹"))
         except ValueError:
-            return f"'{args[2]}' is not a price."
+            return f"'{html.escape(args[2])}' is not a price."
         note = " ".join(args[3:])
 
         def fn(cfg):

@@ -21,6 +21,7 @@ tolerance). Otherwise the old model stays and the candidate's metrics are saved 
 """
 from __future__ import annotations
 
+import gc
 import json
 import logging
 from datetime import datetime
@@ -130,7 +131,7 @@ def _evaluate(df: pd.DataFrame, feats: list[str], ret_col: str, test_frac=0.4, f
         m = _make_model().fit(tr[feats], tr["target"])
         p = m.predict_proba(te[feats])[:, 1]
         preds.append(pd.DataFrame({"p": p, "y": te["target"].values, "r": te[ret_col].values,
-                                   "fold": i, "ticker": te["ticker"].values if "ticker" in te else ""},
+                                   "fold": i, "ticker": te["ticker"].astype(str).values if "ticker" in te else ""},
                                   index=te.index))
         info = {"period": f"{pd.Timestamp(test_start):%Y-%m-%d} to {pd.Timestamp(test_end):%Y-%m-%d}",
                 "rows": int(len(te)), "auc": round(_safe_auc(te["target"].values, p), 4)}
@@ -204,7 +205,10 @@ def build_intraday_dataset(intra: dict[str, pd.DataFrame], mkt: pd.DataFrame | N
         frames.append(f)
     if not frames:
         raise RuntimeError("No usable intraday data to train on.")
-    return pd.concat(frames).sort_index()
+    out = pd.concat(frames)
+    frames.clear()
+    out["ticker"] = out["ticker"].astype("category")
+    return out.sort_index()
 
 
 def _should_promote(name: str, new: dict) -> tuple[bool, str]:
@@ -233,15 +237,20 @@ def _should_promote(name: str, new: dict) -> tuple[bool, str]:
 
 def train(name: str, data: pd.DataFrame, feats: list[str], ret_col: str, focus: list[str] | None = None,
           top_n: int = 5) -> dict:
-    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=feats + ["target", ret_col])
+    cols = feats + ["target", ret_col]
+    ok = np.isfinite(data[cols].to_numpy(dtype="float32")).all(axis=1)  # drops NaN and ±inf rows
+    data = data[ok]
+    del ok
+    log.info("%s: %d training rows, walk-forward test ...", name, len(data))
     metrics = _evaluate(data, feats, ret_col, focus=focus, kind=name, top_n=top_n)
     metrics["label"] = ("pick trade profitable after costs" if name == "daily"
                         else "beats the NIFTY over 30 minutes")
+    log.info("%s: refitting on all rows ...", name)
     model = _make_model().fit(data[feats], data["target"])  # refit on everything
     imp = sorted(zip(feats, model.feature_importances_.tolist()), key=lambda x: -x[1])
     metrics.update({
         "model": name, "trained_at": datetime.now().isoformat(timespec="seconds"),
-        "rows_total": int(len(data)), "tickers": sorted(data["ticker"].unique().tolist()),
+        "rows_total": int(len(data)), "tickers": sorted(map(str, data["ticker"].unique())),
         "data_start": f"{pd.Timestamp(data.index.min()):%Y-%m-%d}",
         "data_end": f"{pd.Timestamp(data.index.max()):%Y-%m-%d}",
         "top_features": imp[:8], "features": feats,
@@ -312,6 +321,8 @@ def train_all(cfg: dict) -> dict:
     from .features import trade_params
     out = {"daily": train("daily", build_daily_dataset(daily, mkt, trade_params(cfg)), DAILY_FEATURES,
                           "trade_net_ret", focus=wl, top_n=int(cfg["daily_picks"].get("top_n", 5)))}
+    del daily, mkt
+    gc.collect()
 
     sessions = int(cfg["history"]["intraday_days"])
     log.info("Loading %d sessions of %s bars for %d stocks + %s (archive + new downloads) ...",
@@ -320,7 +331,10 @@ def train_all(cfg: dict) -> dict:
     mkt_i = full.pop(idx, None)
     n_days = len({d for df in full.values() for d in df.index.date})
     log.info("Intraday training set: %d sessions", n_days)
-    out["intraday"] = train("intraday", build_intraday_dataset(full, mkt_i), INTRADAY_FEATURES, "rel_fwd_ret",
-                            focus=wl)
+    data = build_intraday_dataset(full, mkt_i)
+    del full, mkt_i  # raw bars aren't needed any more: free them before the model copies
+    gc.collect()
+    out["intraday"] = train("intraday", data, INTRADAY_FEATURES, "rel_fwd_ret", focus=wl)
+    del data
     TRAIN_STAMP.write_text(json.dumps({"at": datetime.now().isoformat(timespec="seconds")}))
     return out

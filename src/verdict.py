@@ -11,6 +11,7 @@ min_stop_pct away.
 """
 from __future__ import annotations
 
+import html
 import math
 
 DEFAULTS = {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
@@ -115,7 +116,7 @@ def changes(state: dict, last: dict, cfg: dict | None = None) -> list[dict]:
         if prev == "BUY" and v["action"] == "SELL":
             msg += " · <b>was BUY: exit longs</b>"
         if v.get("reasons"):
-            msg += " · " + ", ".join(v["reasons"])
+            msg += " · " + html.escape(", ".join(v["reasons"]), quote=False)
         out.append({"ticker": t, "kind": "verdict", "direction": "up" if v["action"] == "BUY" else "down",
                     "price": float(row["price"]), "message": msg, "verdict": v,
                     "key": f"{t}|verdict|{v['action']}|", "once_per_day": False})
@@ -130,5 +131,5 @@ def one_line(v: dict | None) -> str:
     if v.get("stop") is not None:
         s += f" · SL ₹{v['stop']:,.2f} · Target ₹{v['target']:,.2f}"
     if v.get("reasons"):
-        s += " · " + ", ".join(v["reasons"])
+        s += " · " + html.escape(", ".join(v["reasons"]), quote=False)
     return s

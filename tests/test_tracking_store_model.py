@@ -90,3 +90,27 @@ def test_promotion_rule(monkeypatch):
     assert not model._should_promote("daily", {"auc": 0.6, "features": ["a"]})[0]    # no profit metric
     cur["metrics"]["eval_method"] = "old"
     assert model._should_promote("daily", {"picks_net_pct": -1.0, "features": ["a"]})[0]  # old method: replace
+
+
+def test_intraday_training_end_to_end_on_synthetic_bars(tmp_path, monkeypatch):
+    """build_intraday_dataset -> train(): categorical tickers, inf/NaN filtering, metrics and save."""
+    from src import model as mdl
+    monkeypatch.setattr(mdl, "MODEL_DIR", tmp_path)
+    rng = np.random.default_rng(0)
+    days = pd.bdate_range("2026-06-01", periods=40)
+    idx = pd.DatetimeIndex([d + pd.Timedelta(hours=9, minutes=15 + 5 * i) for d in days for i in range(75)]
+                           ).tz_localize(IST)
+
+    def bars(seed):
+        r = np.random.default_rng(seed)
+        c = 100 * np.exp(np.cumsum(r.normal(0, 0.002, len(idx))))
+        return pd.DataFrame({"Open": c, "High": c * 1.001, "Low": c * 0.999, "Close": c,
+                             "Volume": r.integers(1_000, 5_000, len(idx)).astype(float)}, index=idx)
+
+    data = mdl.build_intraday_dataset({f"S{i}.NS": bars(i) for i in range(4)}, bars(99))
+    assert str(data["ticker"].dtype) == "category"
+    data.iloc[0, 0] = np.inf                                      # must be filtered, not crash LightGBM
+    m = mdl.train("intraday", data, mdl.INTRADAY_FEATURES, "rel_fwd_ret", focus=["S0.NS", "S1.NS"])
+    assert m["promoted"] and (tmp_path / "intraday.joblib").exists()
+    assert m["tickers"] == ["S0.NS", "S1.NS", "S2.NS", "S3.NS"] and m["rows_total"] < len(data)
+    assert 0.0 <= m["auc"] <= 1.0

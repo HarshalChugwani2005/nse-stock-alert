@@ -78,10 +78,18 @@ class PickWatch:
         d = self.data
         if d and d.get("session") == today and d.get("generated_at") == pj.get("generated_at"):
             return False
-        announced = d.get("announced", []) if d and d.get("session") == today else []
+        same_day = bool(d and d.get("session") == today)
+        announced = d.get("announced", []) if same_day else []
+        # Picks already entered (announced as live) are real positions: a regenerated picks file
+        # (e.g. 09:35 live picks, possibly empty) must not drop them or reset their entry.
+        entered = {p["ticker"]: p for p in (d.get("picks", []) if same_day else [])
+                   if p.get("status") != "waiting"}
         mode = pj.get("mode", "live")
         rows = []
         for p in pj.get("picks", []):
+            if p["ticker"] in entered:
+                rows.append(entered.pop(p["ticker"]))
+                continue
             live = mode == "live"
             rows.append({"ticker": p["ticker"], "ref_entry": float(p["entry"]),
                          "ref_stop": float(p["stop"]), "ref_target": float(p["target"]),
@@ -91,6 +99,7 @@ class PickWatch:
                          "entry_time": pj["generated_at"] if live else None,
                          "status": "open" if live else "waiting",
                          "price": None, "pnl_pct": None, "exit": None, "exit_time": None})
+        rows += entered.values()
         self.data = {"session": today, "generated_at": pj.get("generated_at"), "mode": mode,
                      "picks": rows, "announced": announced, "updated": now.isoformat(timespec="seconds")}
         self._save()

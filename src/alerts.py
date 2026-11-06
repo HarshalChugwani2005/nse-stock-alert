@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import csv
+import html
 import json
+import re
 import logging
 import time
 from datetime import datetime, timedelta
@@ -44,13 +46,17 @@ def _split_message(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
     return parts
 
 
+def plain_text(text: str) -> str:
+    """HTML message -> plain text (tags removed, entities decoded), for when Telegram rejects the HTML."""
+    return html.unescape(re.sub(r"</?(b|i|u|s|code|pre|a)(\s[^>]*)?>", "", text))
+
+
 def _post(token: str, chat: str, text: str, attempts: int = 3) -> bool | None:
     """True = sent, False = Telegram refused it (retrying won't help), None = couldn't reach Telegram."""
+    data = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     for attempt in range(attempts):
         try:
-            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                              data={"chat_id": chat, "text": text, "parse_mode": "HTML",
-                                    "disable_web_page_preview": True}, timeout=15)
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=15)
         except requests.RequestException as e:
             log.warning("Telegram send failed (attempt %d/%d): %s", attempt + 1, attempts, e)
             time.sleep(2 * (attempt + 1))
@@ -67,6 +73,10 @@ def _post(token: str, chat: str, text: str, attempts: int = 3) -> bool | None:
             continue
         if r.status_code >= 500:
             time.sleep(2 * (attempt + 1))
+            continue
+        if r.status_code == 400 and "parse entities" in r.text and "parse_mode" in data:
+            log.warning("Telegram rejected the message's HTML (%s); re-sending as plain text", r.text[:120])
+            data = {"chat_id": chat, "text": plain_text(text), "disable_web_page_preview": True}
             continue
         log.error("Telegram error %s: %s", r.status_code, r.text[:200])
         return False  # 4xx other than 429: retrying won't help

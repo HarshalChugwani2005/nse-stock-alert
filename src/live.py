@@ -10,6 +10,7 @@ Daily schedule (IST, trading days):
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import threading
@@ -320,8 +321,16 @@ class LiveEngine:
             state[t] = row
             all_raw += fresh
             to_send += send
-        # Direct "BUY now" / "SELL now" alerts when a stock's verdict changes.
+        # Direct "BUY now" / "SELL now" alerts when a stock's verdict changes. Today's last verdicts
+        # are kept on disk so a restart doesn't re-announce every stock's current call.
+        if not self.last_verdict:
+            saved = self.get_state("last_verdict") or {}
+            if saved.get("day") == today:
+                self.last_verdict.update(saved.get("verdicts", {}))
+        before = dict(self.last_verdict)
         to_send += vd.changes(state, self.last_verdict, self.cfg.get("verdict"))
+        if self.last_verdict != before:
+            self.set_state("last_verdict", {"day": today, "verdicts": dict(self.last_verdict)})
 
         quiet = float(sc.get("quiet_after_open_minutes", 0) or 0)
         if quiet and _minutes_since_open(now) < quiet:
@@ -401,7 +410,7 @@ class LiveEngine:
             return 0
         except Exception as e:
             log.warning("LTP request failed: %s", e)
-            self.health.fail("ltp", f"last error: {str(e)[:150]}", now)
+            self.health.fail("ltp", f"last error: {html.escape(str(e)[:150])}", now)
             return 0
         if not px:
             self.health.fail("ltp", "Upstox answered with no prices", now)
@@ -766,7 +775,7 @@ class LiveEngine:
                 log.exception("Tick failed (will retry): %s", e)
                 now = now_ist()
                 if in_session(now):
-                    self.health.fail("scan", f"last error: {str(e)[:150]}", now)
+                    self.health.fail("scan", f"last error: {html.escape(str(e)[:150])}", now)
                     self.health.check(now)
                 time.sleep(self.cfg["live"]["poll_seconds"])
         self.stop_stream()

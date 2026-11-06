@@ -116,8 +116,12 @@ def main():
     elif args.command == "train":
         from src import upstox
         from src.model import train_all
-        with upstox.background():  # gentle on Upstox's limits (an engine may be running too)
-            res = train_all(cfg)
+        try:
+            with upstox.background():  # gentle on Upstox's limits (an engine may be running too)
+                res = train_all(cfg)
+        except BaseException as e:  # incl. MemoryError / Ctrl+C: leave the reason in app.log, not just the console
+            logging.getLogger("train").exception("Training failed: %r", e)
+            raise
         for name, m in res.items():
             print(f"\n=== {name} model (walk-forward test on unseen period {m['test_period']}) ===")
             print(f"  {'REPLACED current model' if m.get('promoted') else 'KEPT current model'}: "

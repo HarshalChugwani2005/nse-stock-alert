@@ -430,6 +430,83 @@ with tab_picks:
     else:
         st.info("No picks generated yet today.")
 
+    # ------------------------------------------------------------ swing portfolio
+    st.divider()
+    from src import research as _research
+    from src import swing as _swing
+    sw_cfg = cfg.get("swing") or {}
+    st.subheader(f"Swing portfolio ({sw_cfg.get('strategy', 'momentum 12-1m')})")
+    st.caption(f"Every {sw_cfg.get('hold_days', 20)} sessions, after the close, the engine ranks the training "
+               f"universe and posts the top {sw_cfg.get('top_n', 10)} to Telegram: buy at the next open, equal "
+               "amounts, hold until the next rebalance (delivery trades). Chosen with `python app.py research`. "
+               "Paper-trade it first; not investment advice.")
+    sw_port = _swing.load_portfolio()
+    if sw_port:
+        st.write(f"Held since **{pd.Timestamp(sw_port['entry_session']):%a %d %b %Y}** · next rebalance after "
+                 f"the close of **{pd.Timestamp(sw_port['next_signal']):%a %d %b %Y}**")
+        if not sw_port.get("edge_ok", True):
+            st.warning(f"No proven back-test edge ({sw_port.get('edge_why')}).", icon="⚠️")
+        mom = str(sw_port.get("strategy", "")).startswith("momentum")
+        rows = [{"Stock": short(x["ticker"]), "Sector": x.get("sector", ""),
+                 ("Momentum %" if mom else "Score"): x["score"] * 100 if mom else x["score"],
+                 "Entry ₹": x.get("entry"), "Last close ₹": x.get("last"),
+                 "P&L % (before costs)": ((x["last"] / x["entry"] - 1) * 100) if x.get("entry") and x.get("last")
+                 else None}
+                for x in sw_port["holdings"]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     column_config={"Entry ₹": st.column_config.NumberColumn(format="%.2f"),
+                                    "Last close ₹": st.column_config.NumberColumn(format="%.2f"),
+                                    "Momentum %": st.column_config.NumberColumn(format="%+.0f"),
+                                    "P&L % (before costs)": st.column_config.NumberColumn(format="%+.2f")})
+        if any(x.get("entry") is None for x in sw_port["holdings"]):
+            st.caption("Entry prices fill in from the entry session's opening prices after its close.")
+    else:
+        st.info("No swing portfolio yet: the engine builds one after the close (16:00 IST) on a trading day. "
+                "Preview today's ranking with `python app.py swing`.")
+    sw_rec = _swing.load_record()
+    if not sw_rec.empty:
+        net = pd.to_numeric(sw_rec["net_pct"], errors="coerce")
+        bench = pd.to_numeric(sw_rec["bench_pct"], errors="coerce")
+        st.markdown(f"**Forward record (paper):** {len(sw_rec)} period(s), {net.mean():+.2f}% per period after "
+                    f"costs vs {bench.mean():+.2f}% for all stocks; beat them in {(net > bench).sum()}/{len(sw_rec)}.")
+        st.dataframe(sw_rec, hide_index=True, width="stretch")
+    try:
+        sw_bt = json.loads(_swing.BACKTEST_FILE.read_text())
+    except Exception:
+        sw_bt = None
+    if sw_bt:
+        spans = [(f"{sw_bt['before'].get('from', '')[:7]} to {sw_bt['split'][:7]} (not used to choose it)",
+                  sw_bt["before"]), (f"{sw_bt['split'][:7]} to {sw_bt['after'].get('to', '')[:7]}", sw_bt["after"])]
+        st.markdown(f"**Back-test** (top {sw_bt['top_n']} of {sw_bt['universe_size']} stocks, {sw_bt['cost_pct']}% "
+                    f"round-trip costs, averaged over {sw_bt['calendars']} rebalance calendars, computed "
+                    f"{pd.Timestamp(sw_bt['computed_at']):%d %b %Y})")
+        st.dataframe(pd.DataFrame([{"Period": name, "Strategy %/yr": x.get("net_pct_per_year"),
+                                    "All stocks %/yr": x.get("bench_pct_per_year"),
+                                    "Calendars beating all stocks": x.get("calendars_beating_bench"),
+                                    "Max drawdown %": x.get("max_drawdown_pct"),
+                                    "Worst period %": x.get("worst_period_pct")} for name, x in spans if x]),
+                     hide_index=True, width="stretch")
+        by_year = pd.DataFrame(sw_bt.get("by_year", {})).T.rename(
+            columns={"net_pct_per_year": "Strategy %/yr", "bench_pct_per_year": "All stocks %/yr"})
+        if not by_year.empty:
+            st.bar_chart(by_year, stack=False)
+        st.caption("Compounded yearly returns. The universe is today's index members, so stocks that fell out of the "
+                   "index are missing (survivorship bias): the back-test flatters both columns, momentum most. "
+                   "Momentum can also fall hard when the market turns (see the worst period).")
+    if _research.RESULTS_FILE.exists():
+        with st.expander("Strategy research: every algorithm on the same test (`python app.py research`)"):
+            rr = json.loads(_research.RESULTS_FILE.read_text())
+            st.caption(f"Walk-forward test {rr['test_span']}, top {rr['top_n']} of {rr['universe_size']} stocks, "
+                       f"costs {rr['costs_pct_round_trip']}. Ranked on periods 1-3; P4 never used to rank. "
+                       f"Run {pd.Timestamp(rr['generated_at']):%d %b %Y %H:%M}.")
+            st.dataframe(pd.DataFrame([{"Strategy": r["strategy"], "Hold (days)": r["hold_days"],
+                                        "Net %/yr P1-3": r["select"].get("net_pct_per_year"),
+                                        "All stocks %/yr P1-3": r["select"].get("bench_pct_per_year"),
+                                        "t (excess)": r["select"].get("t_stat_excess"),
+                                        "Net %/yr P4": r["confirm"].get("net_pct_per_year"),
+                                        "All stocks %/yr P4": r["confirm"].get("bench_pct_per_year")}
+                                       for r in rr["ranked"]]), hide_index=True, width="stretch")
+
 
 # ---------------------------------------------------------------- track record
 with tab_track:

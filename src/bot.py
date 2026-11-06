@@ -24,6 +24,7 @@ LAST_CHAT_FILE = STATE_DIR / "last_seen_chat.json"
 HELP = """<b>Commands</b>
 /status – engine, market and model status
 /picks – latest daily picks, with live P&amp;L during the session
+/swing – monthly momentum swing portfolio: holdings, P&amp;L since entry, forward record
 /movers – market scanner: unusual stocks across the index, breadth, top gainers/losers
 /board – re-post the pinned live board at the bottom of the chat
 /price SYMBOL – live price, day change, RSI, VWAP
@@ -213,6 +214,11 @@ class CommandBot:
             if block:
                 text += "\n\n" + block
         return text
+
+    def cmd_swing(self, args):
+        from . import swing
+        prices = {t: p["price"] for t, p in (getattr(self.engine, "live_px", None) or {}).items()}
+        return swing.format_status(swing.load_portfolio(), swing.load_record(), prices)
 
     def cmd_movers(self, args):
         from .scanner import format_movers, load_saved

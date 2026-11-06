@@ -70,7 +70,8 @@ def _strip_html(msg: str) -> str:
 def main():
     ap = argparse.ArgumentParser(description="NSE stock analysis, prediction and alerts")
     ap.add_argument("command", choices=["start", "setup", "train", "live", "picks", "track", "brief", "once",
-                                        "scan", "test-telegram", "dashboard", "upstox-login", "live-check"])
+                                        "scan", "test-telegram", "dashboard", "upstox-login", "live-check",
+                                        "research", "swing"])
     ap.add_argument("--config", default=None)
     ap.add_argument("--no-browser", action="store_true", help="start: don't open the browser (autostart)")
     ap.add_argument("--date", default=None, help="track: only this session (YYYY-MM-DD)")
@@ -112,6 +113,16 @@ def main():
             LiveEngine(cfg).run()
         finally:
             dash.terminate()
+
+    elif args.command == "swing":
+        # Today's swing ranking + back-test; saves and sends nothing (the engine rebalances on schedule).
+        from src.swing import preview
+        print(_strip_html(preview(cfg)))
+
+    elif args.command == "research":
+        # Compares algorithms and holding periods on the local archive; changes no model.
+        from src.research import format_results, run
+        print(format_results(run(cfg)))
 
     elif args.command == "train":
         from src import upstox

@@ -73,6 +73,20 @@ def daily_features(df: pd.DataFrame, mkt: pd.DataFrame | None = None, trade: dic
     return d
 
 
+# Slower features for multi-week holds (momentum skips the last month, the classic 12-1 rule).
+SLOW_FEATURES = ["mom_126_21", "mom_252_21", "vol_60", "ret60"]
+
+
+def add_slow_features(f: pd.DataFrame) -> pd.DataFrame:
+    """Adds SLOW_FEATURES to a daily_features() frame, in place. Past closes only."""
+    c = f["Close"]
+    f["mom_126_21"] = c.shift(21) / c.shift(126) - 1   # 6 months ago -> 1 month ago
+    f["mom_252_21"] = c.shift(21) / c.shift(252) - 1   # 12 months ago -> 1 month ago
+    f["vol_60"] = np.log(c).diff().rolling(60).std()
+    f["ret60"] = c.pct_change(60)
+    return f
+
+
 def add_cross_sectional(panel: pd.DataFrame, sectors: dict[str, str] | None = None) -> pd.DataFrame:
     """panel: daily feature rows of many stocks (index = date, a "ticker" column).
     Adds XS_FEATURES in place: same-day percentile ranks and sector-relative returns.
@@ -81,7 +95,8 @@ def add_cross_sectional(panel: pd.DataFrame, sectors: dict[str, str] | None = No
     g = panel.groupby(level=0)
     for col in XS_BASE:
         panel[f"xs_{col}"] = g[col].rank(pct=True)
-    sec = panel["ticker"].astype(str).map(sectors or {}).fillna("other")
+    known = sectors or {}
+    sec = panel["ticker"].astype(str).map(lambda t: known.get(t, "other"))
     for n in (5, 20):
         col = f"ret{n}"
         panel[f"sec_rel_ret{n}"] = panel[col] - panel[col].groupby([day, sec.values]).transform("mean")

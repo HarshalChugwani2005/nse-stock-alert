@@ -32,7 +32,7 @@ from .board import LiveBoard, format_board
 from .features import intraday_features
 from .health import FeedMonitor
 from .market import (CLOSE, OPEN, holiday_calendar_ok, is_market_open, is_trading_day, market_status,
-                     next_open, now_ist)
+                     next_open, now_ist, session_finished_today)
 from .picks import compute_picks, format_saved
 from .pickwatch import PickWatch, format_event
 from .scanner import Scanner
@@ -519,6 +519,51 @@ class LiveEngine:
             log.exception("End-of-day job failed: %s", e)
         return True
 
+    def maybe_swing(self, now: datetime) -> bool:
+        """After the close: record finished swing periods and rebalance the portfolio when due.
+        Retries every 15 minutes if the day's final bars aren't in yet."""
+        from . import swing
+        try:
+            s = swing.settings(self.cfg)
+        except ValueError as e:
+            log.error("%s", e)
+            return False
+        if not s["enabled"] or not session_finished_today(now) or now.time() < parse_hhmm(s["send_at"], "16:00"):
+            return False
+        if self._done_today("swing_on", now.date()):
+            return False
+        retry = getattr(self, "_swing_retry_at", None)
+        if retry is not None and now < retry:
+            return False
+        try:
+            daily, mkt = swing.load_universe_daily(self.cfg)
+            closed = swing.update(self.cfg, daily, now.date())
+            msg = swing.format_closed(closed) if closed else ""
+            if swing.due(self.cfg, now):
+                panel = swing.build(self.cfg, daily, mkt)
+                bt = swing.cached_backtest(self.cfg, panel)
+                ok, why = swing.edge(bt, self.cfg)
+                if ok or not s["require_edge"]:
+                    port = swing.rebalance(self.cfg, panel, now, bt)
+                    msg = swing.format_rebalance(port, bt, closed)
+                    self.set_state("swing_block_notice", None)
+                    log.info("Swing portfolio rebalanced: %s", [x["ticker"] for x in port["holdings"]])
+                elif self.get_state("swing_block_notice") != why:  # tell once, not every day
+                    held = swing.load_portfolio()
+                    msg = "\n".join(x for x in (msg, (
+                        f"⚠️ <b>Swing strategy paused</b>: the back-test no longer shows an edge ({html.escape(why)})."
+                        + (" Not rebalancing; consider selling the current holdings (/swing)." if held else ""))) if x)
+                    self.set_state("swing_block_notice", why)
+            if msg:
+                send_telegram(self.cfg, msg)
+            self._mark_done("swing_on", now.date())
+            self._swing_retry_at = None
+            return True
+        except Exception as e:
+            log.exception("Swing portfolio job failed (retrying in 15 min): %s", e)
+            self._swing_retry_at = now + timedelta(minutes=15)
+            return False
+
     def ensure_models(self, max_age_days: int = 7):
         """Trains on first run, and retrains when the last training run is over a week old."""
         from .model import train_all
@@ -581,7 +626,8 @@ class LiveEngine:
         targets = [next_open(now)]
         day = now.replace(second=0, microsecond=0)
         for t in (parse_hhmm(rc.get("brief_at"), "09:05"), parse_hhmm(rc.get("eod_at"), "15:35"),
-                  parse_hhmm((self.cfg.get("upstox") or {}).get("login_reminder_at"), "08:30")):
+                  parse_hhmm((self.cfg.get("upstox") or {}).get("login_reminder_at"), "08:30"),
+                  parse_hhmm((self.cfg.get("swing") or {}).get("send_at"), "16:00")):
             cand = day.replace(hour=t.hour, minute=t.minute)
             if cand <= now:
                 cand += timedelta(days=1)
@@ -761,6 +807,7 @@ class LiveEngine:
                 self.maybe_premarket_brief(now)
                 if self.maybe_end_of_day(now):
                     self.ensure_models()
+                self.maybe_swing(now)
                 wait = self._seconds_to_next_event(now_ist())
                 if time.time() - last_idle_log > 1800:  # heartbeat for the dashboard, not log spam
                     nxt = next_open()

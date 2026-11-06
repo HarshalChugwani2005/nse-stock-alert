@@ -153,6 +153,9 @@ DEFAULTS = {
                 "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
     # Picks need a proven edge: top picks' net return per trade (walk-forward, after costs) >= this %.
     "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True, "min_edge_net_pct": 0.0},
+    # Monthly momentum swing portfolio (src/swing.py): delivery trades, cost_pct = round trip.
+    "swing": {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
+              "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6},
     "signals": {
         "quiet_after_open_minutes": 15,
         "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},

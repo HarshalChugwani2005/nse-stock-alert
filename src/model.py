@@ -338,9 +338,14 @@ def train_all(cfg: dict) -> dict:
     daily = get_daily(tickers + [idx], years=cfg["history"]["daily_years"])
     mkt = daily.pop(idx, None)
     from .features import trade_params
-    out = {"daily": train("daily", build_daily_dataset(daily, mkt, trade_params(cfg), sector_map(cfg)),
-                          DAILY_MODEL_FEATURES,
-                          "trade_net_ret", focus=wl, top_n=int(cfg["daily_picks"].get("top_n", 5)))}
+    out = {}
+    # The daily (next-session picks) model is only trained while daily picks are on.
+    if (cfg.get("daily_picks") or {}).get("enabled", True):
+        out["daily"] = train("daily", build_daily_dataset(daily, mkt, trade_params(cfg), sector_map(cfg)),
+                             DAILY_MODEL_FEATURES,
+                             "trade_net_ret", focus=wl, top_n=int(cfg["daily_picks"].get("top_n", 5)))
+    else:
+        log.info("Daily picks are off: skipping the daily model.")
     del daily, mkt
     gc.collect()
 

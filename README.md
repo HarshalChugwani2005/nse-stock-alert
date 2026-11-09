@@ -10,6 +10,7 @@ if Upstox returns nothing for a stock, it is retried, then skipped and logged.
 
 | Feature | How |
 |---|---|
+| **Intraday trade signals** (main mode) | A BUY or SHORT SELL message when a stock's verdict turns, with stop-loss and target, then a matching SELL / BUY TO COVER when the trade ends: stop, target, signal reversed, model turned, or the 15:15 square-off. Every trade is recorded after costs and marked 🧪 PAPER until the forward record earns it (`/trades`, dashboard). `python app.py backtest` replays the same rules on the 5-minute archive |
 | Historical analysis | ~8 years of daily bars + 5-minute bars for every stock in your watchlist, plus the NIFTY 50 index as market context. 5-minute bars are archived locally every day, so the training history keeps growing |
 | Predictions | Two LightGBM models: **daily** (will this stock's pick trade beat the median stock's tomorrow? ranked against the whole NIFTY 200) and **intraday** (will it beat the NIFTY over the next 30 minutes?), tested walk-forward on data they never saw |
 | Swing portfolio | The strategy that held up best in testing: every 20 sessions, after the close, the top 10 NIFTY 200 stocks by 12-1 month momentum, to buy at the next open and hold. Paper-tracked against the whole index (`/swing`, dashboard) |
@@ -97,7 +98,8 @@ Send these to your bot (only your own chat id is obeyed):
 | Command | What it does |
 |---|---|
 | `/status` | market, data feed health, last scan, stocks added by the scanner, alerts today, mute state, model AUCs |
-| `/picks` | latest daily picks, with live P&L and target/stop status during the session |
+| `/trades` | intraday trades: open positions with live P&L, today's exits, the forward record and whether signals are PAPER or LIVE |
+| `/picks` | latest daily picks, with live P&L and target/stop status during the session (daily picks are off in intraday mode) |
 | `/swing` | the monthly momentum swing portfolio: holdings, P&L since entry, next rebalance, forward record |
 | `/movers` (or `/scan`) | market scanner: unusual stocks across the index, breadth, top gainers and losers |
 | `/board` | re-post the pinned live board at the bottom of the chat (after hours: show the final one) |
@@ -125,6 +127,7 @@ python app.py start           # what start.bat runs: setup if needed + engine + 
 python app.py start --no-browser
 python app.py setup           # (re)connect Telegram
 python app.py train           # retrain now and print the walk-forward test results
+python app.py backtest        # replay the intraday trade rules on the 5-minute archive (--universe: NIFTY 200)
 python app.py once            # one scan right now, prints the state
 python app.py scan            # one market-wide scan right now, prints the movers
 python app.py picks           # compute and send buy candidates now (next session after 15:45)
@@ -220,6 +223,35 @@ rest of the market cheaply:
 Replayed on 28 Oct – 3 Nov 2026 (whole-day numbers), this flagged 7–10 of the NIFTY 200 per day.
 The scanner finds stocks that are *moving unusually*; it does not predict where they go next. Relative
 volume uses a typical NSE intraday volume curve, so it's an estimate, least reliable in the first 15 minutes.
+
+## Intraday trade signals
+
+The app's main job (`trading:` in `config.yaml`; daily picks and the swing portfolio are switched off).
+
+* **Entry**, at a 5-minute scan between `start_after` (09:30) and `no_new_after` (14:45): a stock's
+  verdict *turns* BUY (long) or SELL (short) between two scans of the same session. The first scan
+  after a start or restart only records verdicts, so a stock that was already BUY is not a new signal.
+  When the intraday model has a proven edge it must agree; before that, a reading of
+  `model_veto_prob` (0.7) or more against the trade still blocks it.
+* **Limits**: at most `max_open` positions, `max_same_side` (2) of them in one direction (four shorts at
+  once are one bet on the market falling), `max_trades_per_day` trades, and no new entries once the
+  day's closed trades sum to −`max_daily_loss_pct` (1.5%) or `max_stops_per_day` (3) stops are hit.
+  Set a limit to 0 to turn it off. Open positions keep running to their own exits.
+* **Exit**, whichever comes first: the stop-loss or target (live prices every second, plus completed
+  bars' High/Low), the verdict flipping to the other side, the model turning against the trade, or
+  `square_off_at` (15:15).
+* **Costs** (`trading.costs`): the NSE intraday charges for `capital_per_trade` (₹20 or 0.03% brokerage per
+  order, STT 0.025% on the sell leg, exchange and SEBI fees, stamp duty 0.003% on the buy leg, 18% GST)
+  plus `slippage_pct_per_side` (0.05%): about 0.18% a round trip on ₹1 lakh. Check your broker's current
+  rates. `costs.model: flat` uses `tracking.cost_pct` instead.
+* **Record**: every closed trade goes to `data/intraday_trades.csv` with its net return after
+  those costs. With `mode: auto`, signals are marked 🧪 PAPER until the record has
+  `live_min_sessions` sessions and `live_min_trades` trades averaging at least `live_min_avg_net_pct`,
+  and go back to PAPER if it drops below. The app never places orders.
+* **Back-test**: `python app.py backtest` replays the same rules on the archive (entering at the next
+  bar's open, without the model vote, since the model was trained on those bars), applies the same
+  limits across all stocks, and saves each run to `data/backtest_intraday.json` (last 20) so the
+  output shows how a rule change compares with the previous run.
 
 ## Live pick tracking
 
@@ -333,6 +365,7 @@ src/alerts.py                Telegram delivery, cooldown, alert log
 src/scanner.py               market-wide scanner (index list, baseline, rating, promotion)
 src/research.py              strategy research: algorithms x holding periods, walk-forward, after costs
 src/swing.py                 monthly momentum swing portfolio: ranking, rebalance, record, back-test
+src/trader.py                intraday trade signals: entries, exits, square-off, forward record, back-test
 src/picks.py                 daily buy candidates
 src/pickwatch.py             live tracking of today's picks (target/stop messages)
 src/tracking.py              picks paper-trading record

@@ -99,7 +99,7 @@ def premarket_brief(cfg: dict, daily: dict, mkt: pd.DataFrame | None, now) -> st
 
 
 def eod_summary(cfg: dict, daily: dict, mkt: pd.DataFrame | None, intra: dict, idx: str,
-                n_alerts: int, pick_rows: list[dict], next_open_dt) -> str:
+                n_alerts: int, pick_rows: list[dict], next_open_dt, trades_text: str = "") -> str:
     """intra must contain today's 5-minute bars for the watchlist (and ideally the index)."""
     now_day = next((df.index[-1].date() for df in intra.values() if df is not None and not df.empty), None)
     label = f" — {pd.Timestamp(now_day):%a %d %b}" if now_day else ""
@@ -124,6 +124,9 @@ def eod_summary(cfg: dict, daily: dict, mkt: pd.DataFrame | None, intra: dict, i
         lines.append("\n<b>Watchlist movers</b>")
         lines += mv
     lines.append(f"\n{n_alerts} alert{'s' if n_alerts != 1 else ''} sent today.")
+    if trades_text:
+        lines.append(f"
+{trades_text}")
     ps = tracking.format_session(pick_rows)
     if ps:
         lines.append(f"\n{ps}")

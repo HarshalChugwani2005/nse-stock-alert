@@ -29,7 +29,7 @@ def _pct(v) -> str:
 
 
 def format_board(snap: dict | None, scan: dict | None, picks: dict | None, problems: list[str],
-                 now: datetime, cost: float = 0.1, closed: bool = False) -> str:
+                 now: datetime, cost: float = 0.1, closed: bool = False, trades: dict | None = None) -> str:
     snap = snap or {}
     stocks = snap.get("stocks") or {}
     src = snap.get("source")
@@ -49,6 +49,18 @@ def format_board(snap: dict | None, scan: dict | None, picks: dict | None, probl
         lines.append(" · ".join(mkt))
     if problems:
         lines.append("⚠️ <b>Feed:</b> " + html.escape("; ".join(problems)))
+
+    if trades and trades.get("session") == today and (trades.get("open") or trades.get("closed")):
+        lines.append("\n<b>Intraday trades</b> (after costs)")
+        for p in trades.get("open", []):
+            r = p.get("pnl_pct")
+            lines.append(f"{'🟢' if p['side'] == 'long' else '🔴'} {html.escape(_short(p['ticker']))} "
+                         f"{p['side']} {_pct(r - cost if r is not None else None)} · SL ₹{p['stop']:,.2f} · "
+                         f"T ₹{p['target']:,.2f}")
+        done = trades.get("closed", [])
+        if done:
+            wins = sum(1 for p in done if p["net_pct"] > 0)
+            lines.append(f"Closed: {len(done)} ({wins} won) · summed {sum(p['net_pct'] for p in done):+.2f}%")
 
     if picks and picks.get("session") == today and picks.get("picks"):
         icon = {"open": "⏳", "waiting": "🕘", "target": "🎯", "stop": "🛑", "closed": "⏹"}

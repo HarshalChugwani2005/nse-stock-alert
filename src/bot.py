@@ -23,8 +23,7 @@ LAST_CHAT_FILE = STATE_DIR / "last_seen_chat.json"
 
 HELP = """<b>Commands</b>
 /status – engine, market and model status
-/picks – latest daily picks, with live P&amp;L during the session
-/swing – monthly momentum swing portfolio: holdings, P&amp;L since entry, forward record
+/trades – intraday trades: open positions with live P&amp;L, today's exits, forward record
 /movers – market scanner: unusual stocks across the index, breadth, top gainers/losers
 /board – re-post the pinned live board at the bottom of the chat
 /price SYMBOL – live price, day change, RSI, VWAP
@@ -32,8 +31,8 @@ HELP = """<b>Commands</b>
 /add SYMBOL · /remove SYMBOL – edit the watchlist
 /level SYMBOL above|below PRICE [note] – add a price alert
 /levels – list your price alerts · /unlevel SYMBOL – remove them
-/mute 30m|2h|today · /unmute – pause alerts (picks and reports still arrive)
-/track – picks paper-trading record
+/mute 30m|2h|today · /unmute – pause alerts (trade signals and reports still arrive)
+/picks · /swing · /track – daily picks and swing portfolio (off in intraday mode)
 /brief – pre-market brief now
 /upstox – live-data login status and link · /upstox &lt;redirect address&gt; – finish the login"""
 
@@ -200,6 +199,17 @@ class CommandBot:
                 m = b["metrics"]
                 lines.append(f"{name.capitalize()} model AUC {m['auc']:.3f} (trained {m['trained_at'][:10]})")
         return "\n".join(lines)
+
+    def cmd_trades(self, args):
+        from . import trader
+        tr = getattr(self.engine, "trader", None)
+        data = tr.data if tr is not None else None
+        if data is None:
+            try:
+                data = json.loads(trader.LIVE_FILE.read_text())
+            except Exception:
+                data = None
+        return trader.format_status(data, self.cfg, now_ist())
 
     def cmd_picks(self, args):
         from .picks import format_saved

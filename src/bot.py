@@ -17,6 +17,7 @@ import requests
 
 from .config import STATE_DIR, load_config, save_config
 from .market import market_status, next_open, now_ist
+from .version import describe
 
 log = logging.getLogger(__name__)
 LAST_CHAT_FILE = STATE_DIR / "last_seen_chat.json"
@@ -34,6 +35,7 @@ HELP = """<b>Commands</b>
 /mute 30m|2h|today · /unmute – pause alerts (trade signals and reports still arrive)
 /picks · /swing · /track – daily picks and swing portfolio (off in intraday mode)
 /brief – pre-market brief now
+/version – which code the engine is running, and whether a restart is needed
 /upstox – live-data login status and link · /upstox &lt;redirect address&gt; – finish the login"""
 
 
@@ -190,6 +192,10 @@ class CommandBot:
                  f"Alerts today: {alerts_today()}",
                  f"Alerts muted until {mute:%a %H:%M}" if mute else "Alerts: on",
                  f"Engine up {(time.time() - self.started) / 3600:.1f} h"]
+        code = getattr(self.engine, "code", None)
+        if code is not None:
+            lines.append("Code: " + describe(code.running)
+                         + (" · ⚠️ newer code on disk, restart to load it (/version)" if code.changed() else ""))
         hm = getattr(self.engine, "health", None)
         problems = hm.summary() if hm else []
         lines.insert(3, ("⚠️ Feed: " + "; ".join(problems)) if problems else "Feed: OK")
@@ -407,6 +413,12 @@ class CommandBot:
                 f"stopped {st['stop_rate'] * 100:.0f}%\n"
                 f"Avg {st['avg_net_pct']:+.2f}% net per trade · total {st['cum_net_pct']:+.1f}%\n"
                 f"Last 20 sessions: win {s20['win_rate'] * 100:.0f}%, avg {s20['avg_net_pct']:+.2f}%")
+
+    def cmd_version(self, args):
+        code = getattr(self.engine, "code", None)
+        if code is None:
+            return "Version unknown: the engine has no code watch."
+        return "<b>Code version</b>\n" + code.status_text()
 
     def cmd_brief(self, args):
         return self.engine.build_brief()

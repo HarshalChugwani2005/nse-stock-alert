@@ -34,6 +34,7 @@ from .health import FeedMonitor
 from .market import (CLOSE, OPEN, holiday_calendar_ok, is_trading_day, market_status,
                      next_open, now_ist, session_finished_today)
 from .picks import compute_picks, format_saved
+from .version import CodeWatch, describe
 from .pickwatch import PickWatch, format_event
 from .scanner import Scanner
 from .trader import Trader
@@ -102,6 +103,7 @@ class LiveEngine:
         self.trader = Trader(cfg)
         self.health = FeedMonitor(cfg)
         self.board = LiveBoard(cfg, self.get_state, self.set_state)
+        self.code = CodeWatch()
 
     def scan_list(self) -> list[str]:
         """Watchlist + stocks the market scanner promoted (hot right now)."""
@@ -808,9 +810,19 @@ class LiveEngine:
         until_scan = (self._next_scan_at - now_ist()).total_seconds()
         time.sleep(max(0.5, min(step, until_scan)))
 
+    def maybe_code_warning(self):
+        """One Telegram message when the source files on disk no longer match the running code."""
+        try:
+            msg = self.code.check()
+        except Exception as e:  # a check must never stop the engine
+            log.warning("Code version check failed: %s", e)
+            return
+        if msg:
+            send_telegram(self.cfg, msg)
+
     def run(self):
         from .bot import CommandBot
-        log.info("Live engine started. Market: %s", market_status())
+        log.info("Live engine started. Market: %s. Code: %s", market_status(), describe(self.code.running))
         # Fresh monitor = no known problems; overwrite health.json so the dashboard doesn't keep
         # showing a problem saved by the previous run (e.g. an outage before a restart).
         self.health._write(now_ist())
@@ -824,7 +836,8 @@ class LiveEngine:
                         "extra_holidays in config.yaml.")
             cmds = "\nSend /help for commands." if self.cfg["telegram"].get("commands", True) else ""
             send_telegram(self.cfg, f"✅ NSE alert bot started. Watching {len(self.wl)} stocks. "
-                                    f"Market: {market_status()}{self._start_msg_data_line()}{warn}{cmds}")
+                                    f"Market: {market_status()}{self._start_msg_data_line()}{warn}{cmds}"
+                                    f"\nCode: {describe(self.code.running)}")
             self._mark_done("started_msg_on")
         else:
             log.info("Restarted (start message already sent today).")
@@ -838,6 +851,7 @@ class LiveEngine:
                 flush_outbox(self.cfg)  # alerts that failed while the network was down
                 now = now_ist()
                 HEARTBEAT_FILE.write_text(now.isoformat(timespec="seconds"))
+                self.maybe_code_warning()
                 if in_session(now):
                     self.maybe_upstox_reminder(now)
                     self._session_loop()

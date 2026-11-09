@@ -4,6 +4,7 @@
     python app.py setup           # connect Telegram (auto-detects your chat id)
     python app.py train           # download real history, train + evaluate models
     python app.py backtest        # replay the intraday trade rules on the 5-minute archive (--universe: NIFTY 200)
+    python app.py research        # compare daily strategies; --intraday: rank intraday entry setups
     python app.py live            # run all day: polls during market hours, sends alerts
     python app.py picks           # compute intraday buy candidates now (next session after the close)
     python app.py track           # score saved picks against real prices (paper-trading record)
@@ -77,7 +78,10 @@ def main():
     ap.add_argument("--no-browser", action="store_true", help="start: don't open the browser (autostart)")
     ap.add_argument("--date", default=None, help="track: only this session (YYYY-MM-DD)")
     ap.add_argument("--universe", action="store_true",
-                    help="backtest: all training-universe stocks (NIFTY 200), not just the watchlist")
+                    help="backtest / research --intraday: all training-universe stocks (NIFTY 200), "
+                         "not just the watchlist")
+    ap.add_argument("--intraday", action="store_true",
+                    help="research: rank intraday entry setups on the 5-minute archive instead")
     args = ap.parse_args()
     # Process role (engine vs. one-off commands), used in logs.
     os.environ.setdefault("NSE_ALERT_ROLE", args.command.replace("-", "_"))
@@ -132,6 +136,15 @@ def main():
             res = trader.backtest(cfg, tickers)
         prev = trader.save_backtest(res, cfg, len(tickers or cfg["watchlist"])) if res.get("trades") else None
         print(trader.format_backtest(res, prev))
+
+    elif args.command == "research" and args.intraday:
+        # Ranks intraday entry setups on the 5-minute archive; saves data/research_intraday.json only.
+        from src import intraday_research, upstox
+        from src.model import training_tickers
+        tickers = training_tickers(cfg) if args.universe else None
+        with upstox.background():
+            res = intraday_research.run(cfg, tickers)
+        print(intraday_research.format_results(res))
 
     elif args.command == "research":
         # Compares algorithms and holding periods on the local archive; changes no model.

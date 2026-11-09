@@ -111,6 +111,7 @@ Send these to your bot (only your own chat id is obeyed):
 | `/mute 30m`, `/mute 2h`, `/mute today`, `/unmute` | pause alerts (picks and reports still arrive) |
 | `/track` | the picks' paper-trading record |
 | `/brief` | pre-market brief now |
+| `/version` | which code the engine is running, and whether newer code on disk needs a restart |
 | `/upstox`, `/upstox <address>` | live-data login status / link; finish the login from a phone |
 
 ## Changing settings
@@ -134,6 +135,7 @@ python app.py picks           # compute and send buy candidates now (next sessio
 python app.py track           # score all saved picks from the last ~60 days
 python app.py swing           # today's swing ranking + back-test (preview: saves and sends nothing)
 python app.py research        # compare algorithms and holding periods on the local history (~10 min)
+python app.py research --intraday [--universe]  # rank intraday entry setups on the 5-minute archive
 python app.py brief           # send the pre-market brief now
 python app.py live            # engine only, no dashboard
 python app.py dashboard       # dashboard only
@@ -231,8 +233,9 @@ The app's main job (`trading:` in `config.yaml`; daily picks and the swing portf
 * **Entry**, at a 5-minute scan between `start_after` (09:30) and `no_new_after` (14:45): a stock's
   verdict *turns* BUY (long) or SELL (short) between two scans of the same session. The first scan
   after a start or restart only records verdicts, so a stock that was already BUY is not a new signal.
-  When the intraday model has a proven edge it must agree; before that, a reading of
-  `model_veto_prob` (0.7) or more against the trade still blocks it.
+  When the intraday model has a proven edge it must agree. `model_veto_prob` (off by default, e.g. 0.7)
+  lets a strong contrary model reading block an entry before then; leave it off while the intraday
+  model's AUC is below 0.5, because its readings are noise.
 * **Limits**: at most `max_open` positions, `max_same_side` (2) of them in one direction (four shorts at
   once are one bet on the market falling), `max_trades_per_day` trades, and no new entries once the
   day's closed trades sum to −`max_daily_loss_pct` (1.5%) or `max_stops_per_day` (3) stops are hit.
@@ -252,6 +255,22 @@ The app's main job (`trading:` in `config.yaml`; daily picks and the swing portf
   bar's open, without the model vote, since the model was trained on those bars), applies the same
   limits across all stocks, and saves each run to `data/backtest_intraday.json` (last 20) so the
   output shows how a rule change compares with the previous run.
+
+### Intraday setup research
+
+`python app.py research --intraday` (add `--universe` for the NIFTY 200, about 3 minutes) replays
+well-known intraday setups on the same bars, fills and costs as the back-test: opening range breakout
+(15 / 30 min), gap-and-go and gap fade, relative strength against the NIFTY at 10:15, volume spikes
+(follow and fade), VWAP pullbacks, the current verdict rules, and a plain "buy at 09:30" baseline.
+Each runs with the verdict's ATR stop and target, and with a 60-minute time exit. The year is split into
+four periods; setups are ranked on the first three, and the last one only confirms. Results are saved
+to `data/research_intraday.json`.
+
+Result on 6 Nov 2025 – 8 Nov 2026 (NIFTY 200, 250 sessions): **no setup clears the ~0.18% round-trip
+cost.** The best ones make +0.02% to +0.06% per trade before costs, and every one loses 0.13–0.22% per
+trade after them, in every period. Five-minute setups on liquid large caps move too little per trade to
+pay for intraday costs; an edge has to come from bigger moves per trade (longer holds, fewer trades)
+or much lower costs.
 
 ## Live pick tracking
 
@@ -366,6 +385,8 @@ src/scanner.py               market-wide scanner (index list, baseline, rating, 
 src/research.py              strategy research: algorithms x holding periods, walk-forward, after costs
 src/swing.py                 monthly momentum swing portfolio: ranking, rebalance, record, back-test
 src/trader.py                intraday trade signals: entries, exits, square-off, forward record, back-test
+src/intraday_research.py     intraday setup research: ORB, gaps, relative strength, volume spikes, VWAP pullbacks
+src/version.py               which code is running; warns when the code on disk changed (restart needed)
 src/picks.py                 daily buy candidates
 src/pickwatch.py             live tracking of today's picks (target/stop messages)
 src/tracking.py              picks paper-trading record

@@ -96,7 +96,6 @@ def test_intraday_training_end_to_end_on_synthetic_bars(tmp_path, monkeypatch):
     """build_intraday_dataset -> train(): categorical tickers, inf/NaN filtering, metrics and save."""
     from src import model as mdl
     monkeypatch.setattr(mdl, "MODEL_DIR", tmp_path)
-    rng = np.random.default_rng(0)
     days = pd.bdate_range("2026-06-01", periods=40)
     idx = pd.DatetimeIndex([d + pd.Timedelta(hours=9, minutes=15 + 5 * i) for d in days for i in range(75)]
                            ).tz_localize(IST)

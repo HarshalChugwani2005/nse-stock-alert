@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .config import DATA_DIR, STATE_DIR
-from .market import IST, now_ist
+from .market import now_ist
 from .verdict import one_line
 
 log = logging.getLogger(__name__)

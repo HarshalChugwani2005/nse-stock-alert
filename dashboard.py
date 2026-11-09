@@ -17,7 +17,7 @@ from src import verdict as vd
 from src.alerts import ALERT_LOG
 from src.config import MODEL_DIR, STATE_DIR, load_config
 from src.data import get_daily, get_intraday
-from src.features import daily_features, intraday_features
+from src.features import intraday_features
 from src.indicators import add_all
 from src.market import is_market_open, market_status, next_open, now_ist
 

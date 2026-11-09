@@ -1,0 +1,23 @@
+# systemd unit for the alert engine. deploy/setup.sh fills in @USER@ and @DIR@ and installs it as
+# /etc/systemd/system/nse-engine.service.  Logs: logs/app.log, or  journalctl -u nse-engine -f
+[Unit]
+Description=NSE Stock Alert engine (scans, trade signals, Telegram)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+Environment=TZ=Asia/Kolkata
+Environment=PYTHONUNBUFFERED=1
+Environment=NSE_ALERT_ROLE=live
+ExecStart=@DIR@/.venv/bin/python app.py live
+# SIGINT = Ctrl+C: the engine stops cleanly; restarted 30 s after any crash, and at boot.
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

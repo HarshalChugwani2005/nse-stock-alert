@@ -1,0 +1,20 @@
+# systemd unit for the Streamlit dashboard. deploy/setup.sh fills in @USER@, @DIR@ and @ADDRESS@.
+# The dashboard has no login and can edit settings, so it only listens on 127.0.0.1 (reach it with an
+# SSH tunnel) or on the server's Tailscale address (your own devices only) - never on a public address.
+[Unit]
+Description=NSE Stock Alert dashboard
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+Environment=TZ=Asia/Kolkata
+Environment=NSE_ALERT_ROLE=dashboard
+ExecStart=@DIR@/.venv/bin/python -m streamlit run dashboard.py --server.headless true --server.address @ADDRESS@ --server.port 8501 --browser.gatherUsageStats false
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

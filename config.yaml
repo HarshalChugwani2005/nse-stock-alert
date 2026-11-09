@@ -145,7 +145,8 @@ verdict:
 
 # Intraday trading signals (the app's main job). Entry: a stock's verdict turns BUY (long) or SELL (short)
 # between two scans (the first scan after a start only records verdicts), and the intraday model agrees when
-# it has a proven edge; a model reading of model_veto_prob or more against the trade blocks it even before.
+# it has a proven edge. model_veto_prob (e.g. 0.7; 0 = off) lets a strong contrary model reading block an entry
+# before that: leave it off while the intraday model's AUC is below 0.5 (its readings are noise).
 # Limits: max_same_side positions in one direction; no new entries once the day's closed trades sum to
 # -max_daily_loss_pct or max_stops_per_day stops are hit (0 turns a limit off). Exit: stop-loss, target, the signal reversing,
 # the model turning, or square_off_at, whichever comes first. Every trade is recorded after costs.
@@ -161,7 +162,7 @@ trading:
   max_trades_per_day: 10
   max_daily_loss_pct: 1.5
   max_stops_per_day: 3
-  model_veto_prob: 0.7
+  model_veto_prob: 0
   start_after: '09:30'
   no_new_after: '14:45'
   square_off_at: '15:15'

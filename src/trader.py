@@ -9,8 +9,9 @@ Entries (checked at every 5-minute scan, between start_after and no_new_after):
   is only recorded: a BUY that was already there is stale, not a new signal. Verdicts are recorded
   from the first scan of the day, so a stock already BUY before start_after is not fresh at it.
   When the intraday model has a proven edge (signals.ml.min_test_auc) it must also agree
-  (p >= 0.5 for a long, <= 0.5 for a short). Even without a proven edge, a strong contrary model
-  reading vetoes the entry (p <= 1 - model_veto_prob for a long, >= model_veto_prob for a short).
+  (p >= 0.5 for a long, <= 0.5 for a short). model_veto_prob (off by default) lets a strong
+  contrary reading veto an entry before the model has proven itself (p <= 1 - model_veto_prob for
+  a long, >= model_veto_prob for a short); only worth turning on if the model's AUC is above 0.5.
   Limits: max_open positions at once, max_same_side of them in one direction (several shorts at
   once are one bet on the market falling), max_trades_per_day, and no new entries once the
   session's closed trades sum to -max_daily_loss_pct or max_stops_per_day stops have been hit.
@@ -68,7 +69,7 @@ DEFAULTS = {"enabled": True, "mode": "auto", "long": True, "short": True, "max_o
             "max_same_side": 2, "max_trades_per_day": 10, "max_daily_loss_pct": 1.5,
             "max_stops_per_day": 3, "start_after": "09:30", "no_new_after": "14:45",
             "square_off_at": "15:15", "exit_on_reverse": True, "exit_on_model": True,
-            "require_model_agree": True, "model_veto_prob": 0.7, "live_min_sessions": 20,
+            "require_model_agree": True, "model_veto_prob": 0, "live_min_sessions": 20,
             "live_min_trades": 40, "live_min_avg_net_pct": 0.05}
 
 BLOCK_TEXT = {"max_open": "max_open positions already open", "max_same_side": "max_same_side reached",

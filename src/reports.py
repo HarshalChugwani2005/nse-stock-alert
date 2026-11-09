@@ -125,8 +125,7 @@ def eod_summary(cfg: dict, daily: dict, mkt: pd.DataFrame | None, intra: dict, i
         lines += mv
     lines.append(f"\n{n_alerts} alert{'s' if n_alerts != 1 else ''} sent today.")
     if trades_text:
-        lines.append(f"
-{trades_text}")
+        lines.append("\n" + trades_text)
     ps = tracking.format_session(pick_rows)
     if ps:
         lines.append(f"\n{ps}")

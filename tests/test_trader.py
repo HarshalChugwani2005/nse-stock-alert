@@ -202,7 +202,8 @@ def test_same_side_limit(tsand):
 
 
 def test_model_veto_without_a_proven_edge():
-    s = trader.settings(CFG)
+    assert trader.entry_side(row("SELL")["verdict"], 0.9, False, trader.settings(CFG)) == "short"  # off by default
+    s = trader.settings(cfg_with(model_veto_prob=0.7))
     sell, buy = row("SELL")["verdict"], row("BUY")["verdict"]
     assert trader.entry_side(sell, 0.78, False, s) is None  # model strongly says up: no short
     assert trader.entry_side(sell, 0.60, False, s) == "short"  # mild disagreement is not a veto

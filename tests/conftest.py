@@ -14,7 +14,7 @@ from src.market import IST  # noqa: E402
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Redirects every file the code writes into a temp folder and captures Telegram sends."""
-    from src import alerts, bot, config, data, health, live, pickwatch, scanner, store, tracking
+    from src import alerts, bot, config, data, health, live, pickwatch, scanner, store, tracking, trader
     monkeypatch.setattr(data, "DAILY_DIR", tmp_path / "history" / "1d")
     monkeypatch.setattr(alerts, "ALERT_LOG", tmp_path / "alerts.csv")
     monkeypatch.setattr(live, "LATEST_FILE", tmp_path / "latest.json")
@@ -31,6 +31,9 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "ENGINE_STATE", tmp_path / "engine_state.json")
     monkeypatch.setattr(bot, "LAST_CHAT_FILE", tmp_path / "last_seen_chat.json")
     monkeypatch.setattr(config, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(trader, "LIVE_FILE", tmp_path / "trades_live.json")
+    monkeypatch.setattr(trader, "RECORD_FILE", tmp_path / "trades.csv")
+    monkeypatch.setattr(trader, "BACKTEST_FILE", tmp_path / "backtest_intraday.json")
     sent = []
 
     def fake_send(cfg, text):

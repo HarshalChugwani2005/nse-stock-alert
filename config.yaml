@@ -143,10 +143,52 @@ verdict:
   min_vol_ratio: 0.3
   alert: true
 
-# Morning buy candidates. require_model_edge: send none unless the daily model's test AUC
+# Intraday trading signals (the app's main job). Entry: a stock's verdict turns BUY (long) or SELL (short)
+# between two scans (the first scan after a start only records verdicts), and the intraday model agrees when
+# it has a proven edge; a model reading of model_veto_prob or more against the trade blocks it even before.
+# Limits: max_same_side positions in one direction; no new entries once the day's closed trades sum to
+# -max_daily_loss_pct or max_stops_per_day stops are hit (0 turns a limit off). Exit: stop-loss, target, the signal reversing,
+# the model turning, or square_off_at, whichever comes first. Every trade is recorded after costs.
+# mode: auto = marked PAPER until the forward record reaches live_min_sessions / live_min_trades with
+# at least live_min_avg_net_pct per trade; paper = always PAPER; live = never PAPER. No orders are placed.
+trading:
+  enabled: true
+  mode: auto
+  long: true
+  short: true
+  max_open: 5
+  max_same_side: 2
+  max_trades_per_day: 10
+  max_daily_loss_pct: 1.5
+  max_stops_per_day: 3
+  model_veto_prob: 0.7
+  start_after: '09:30'
+  no_new_after: '14:45'
+  square_off_at: '15:15'
+  exit_on_reverse: true
+  exit_on_model: true
+  require_model_agree: true
+  live_min_sessions: 20
+  live_min_trades: 40
+  live_min_avg_net_pct: 0.05
+  # Round-trip cost per trade: NSE intraday charges for capital_per_trade (₹) plus slippage on both legs.
+  # Check your broker's current rates. model: flat uses tracking.cost_pct instead.
+  costs:
+    model: charges
+    capital_per_trade: 100000
+    brokerage_per_order: 20.0
+    brokerage_max_pct: 0.03
+    stt_sell_pct: 0.025
+    exchange_pct: 0.00297
+    sebi_pct: 0.0001
+    stamp_buy_pct: 0.003
+    gst_pct: 18.0
+    slippage_pct_per_side: 0.05
+
+# Morning buy candidates (off: the app is set up for intraday trading only). require_model_edge: send none unless the daily model's test AUC
 # reaches min_test_auc (today's models are close to a coin flip).
 daily_picks:
-  enabled: true
+  enabled: false
   send_at: 09:35
   top_n: 5
   min_score: 0.55
@@ -155,3 +197,18 @@ daily_picks:
   stop_atr_mult: 1.0
   target_atr_mult: 1.5
   intraday_atr_factor: 0.6
+  min_edge_net_pct: 0.0
+
+# Swing portfolio (the strategy that held up in `python app.py research`): every hold_days sessions,
+# after the close, buy the top_n universe stocks by 12-1 month momentum at the next open, equal weight.
+# Delivery trades: cost_pct is the round trip. Paper-trade it first; not investment advice.
+# strategy: momentum 12-1m | momentum 6-1m | low volatility | momentum + low vol | reversal 5d
+swing:
+  enabled: false
+  strategy: momentum 12-1m
+  hold_days: 20
+  top_n: 10
+  cost_pct: 0.3
+  send_at: '16:00'
+  require_edge: true
+  min_calendar_share: 0.6

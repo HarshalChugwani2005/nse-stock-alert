@@ -3,6 +3,7 @@
     python app.py start           # ONE command: setup (first time), train, bot + dashboard
     python app.py setup           # connect Telegram (auto-detects your chat id)
     python app.py train           # download real history, train + evaluate models
+    python app.py backtest        # replay the intraday trade rules on the 5-minute archive (--universe: NIFTY 200)
     python app.py live            # run all day: polls during market hours, sends alerts
     python app.py picks           # compute intraday buy candidates now (next session after the close)
     python app.py track           # score saved picks against real prices (paper-trading record)
@@ -71,10 +72,12 @@ def main():
     ap = argparse.ArgumentParser(description="NSE stock analysis, prediction and alerts")
     ap.add_argument("command", choices=["start", "setup", "train", "live", "picks", "track", "brief", "once",
                                         "scan", "test-telegram", "dashboard", "upstox-login", "live-check",
-                                        "research", "swing"])
+                                        "research", "swing", "backtest"])
     ap.add_argument("--config", default=None)
     ap.add_argument("--no-browser", action="store_true", help="start: don't open the browser (autostart)")
     ap.add_argument("--date", default=None, help="track: only this session (YYYY-MM-DD)")
+    ap.add_argument("--universe", action="store_true",
+                    help="backtest: all training-universe stocks (NIFTY 200), not just the watchlist")
     args = ap.parse_args()
     # Process role (engine vs. one-off commands), used in logs.
     os.environ.setdefault("NSE_ALERT_ROLE", args.command.replace("-", "_"))
@@ -118,6 +121,17 @@ def main():
         # Today's swing ranking + back-test; saves and sends nothing (the engine rebalances on schedule).
         from src.swing import preview
         print(_strip_html(preview(cfg)))
+
+    elif args.command == "backtest":
+        # Replays the intraday trade rules on the local 5-minute archive; changes nothing.
+        from src import trader
+        from src.model import training_tickers
+        from src import upstox
+        tickers = training_tickers(cfg) if args.universe else None
+        with upstox.background():  # new days only; gentle on Upstox's limits if the engine is running
+            res = trader.backtest(cfg, tickers)
+        prev = trader.save_backtest(res, cfg, len(tickers or cfg["watchlist"])) if res.get("trades") else None
+        print(trader.format_backtest(res, prev))
 
     elif args.command == "research":
         # Compares algorithms and holding periods on the local archive; changes no model.

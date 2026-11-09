@@ -46,6 +46,7 @@ def test_full_session(sandbox, monkeypatch):
     cfg["watchlist"] = ["TCS.NS"]
     cfg["telegram"].update(enabled=True, bot_token="t", chat_id="1")
     cfg["daily_picks"]["enabled"] = False
+    cfg["trading"]["enabled"] = False  # this test covers the "BUY NOW" verdict alerts (trading replaces them)
     cfg["signals"]["ml"]["enabled"] = False
     cfg["signals"]["price_levels"]["levels"] = []
     cfg["scanner"].update(enabled=True, max_promoted=5, alert=True)
@@ -130,3 +131,37 @@ def test_full_session(sandbox, monkeypatch):
     n = len(sent)
     eng.tick()
     assert not any("BUY NOW" in m for m in sent[n:])
+
+
+def test_trade_signals_through_the_engine(sandbox, monkeypatch, tmp_path):
+    """Verdict turns BUY at a scan -> entry message; live price hits the target -> exit message,
+    sent even while alerts are muted, and recorded."""
+    from src import trader
+    cfg = copy.deepcopy(load_config())
+    cfg["watchlist"] = ["TCS.NS"]
+    cfg["telegram"].update(enabled=True, bot_token="t", chat_id="1")
+    cfg["daily_picks"]["enabled"] = False
+    cfg["signals"]["ml"]["enabled"] = False
+    cfg["scanner"]["enabled"] = False
+    clock = {"now": at("11:00:00")}
+    monkeypatch.setattr(live, "now_ist", lambda: clock["now"])
+    monkeypatch.setattr(alerts, "now_ist", lambda: clock["now"])
+    monkeypatch.setattr(live.mdl, "load", lambda name: None)
+    monkeypatch.setattr(live, "get_intraday", lambda tickers, interval, days=5: {t: _bars() for t in tickers})
+    monkeypatch.setattr(live.vd, "decide", lambda bar, **k: {"action": "BUY", "score": 4, "reasons": ["x"],
+                                                            "stop": bar["Close"] - 1, "target": bar["Close"] + 2})
+    eng = live.LiveEngine(cfg)
+    eng.daily_date = clock["now"].date()
+    eng.set_state("mute_until", at("23:00:00").isoformat())
+    sent = sandbox["sent"]
+    eng.trader._day(clock["now"])["last_action"]["TCS.NS"] = "AVOID"  # an earlier scan: BUY is a fresh change
+    eng.tick()
+    entries = [m for m in sent if "<b>BUY TCS</b>" in m]
+    assert len(entries) == 1 and "PAPER" in entries[0] and not any("BUY NOW" in m for m in sent)
+    entry = eng.trader.open_positions(clock["now"])[0]["entry"]
+    clock["now"] = at("11:01:00")
+    client = FakeUpstox()
+    client.px["TCS.NS"] = entry + 2.5
+    eng.fast_tick(client)
+    assert "SELL (exit long) TCS" in sent[-1] and "target hit" in sent[-1]
+    assert len(trader.load_record()) == 1

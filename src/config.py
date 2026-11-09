@@ -151,6 +151,21 @@ DEFAULTS = {
     # BUY / SELL / AVOID call per stock (dashboard, alerts, /verdict).
     "verdict": {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
                 "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
+    # Intraday trade signals (src/trader.py): entries, exits and a paper-trade forward record.
+    # Limits: max_same_side open in one direction; no new entries after -max_daily_loss_pct summed or
+    # max_stops_per_day stops. model_veto_prob: a contrary model reading this strong blocks an entry.
+    "trading": {"enabled": True, "mode": "auto", "long": True, "short": True, "max_open": 5,
+                "max_same_side": 2, "max_trades_per_day": 10, "max_daily_loss_pct": 1.5,
+                "max_stops_per_day": 3, "start_after": "09:30", "no_new_after": "14:45",
+                "square_off_at": "15:15", "exit_on_reverse": True, "exit_on_model": True,
+                "require_model_agree": True, "model_veto_prob": 0.7, "live_min_sessions": 20,
+                "live_min_trades": 40, "live_min_avg_net_pct": 0.05,
+                # Round-trip cost of an intraday trade (src/trader.py cost_breakdown); model: flat
+                # uses tracking.cost_pct instead.
+                "costs": {"model": "charges", "capital_per_trade": 100000, "brokerage_per_order": 20.0,
+                          "brokerage_max_pct": 0.03, "stt_sell_pct": 0.025, "exchange_pct": 0.00297,
+                          "sebi_pct": 0.0001, "stamp_buy_pct": 0.003, "gst_pct": 18.0,
+                          "slippage_pct_per_side": 0.05}},
     # Picks need a proven edge: top picks' net return per trade (walk-forward, after costs) >= this %.
     "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True, "min_edge_net_pct": 0.0},
     # Monthly momentum swing portfolio (src/swing.py): delivery trades, cost_pct = round trip.

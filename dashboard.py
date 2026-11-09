@@ -127,9 +127,82 @@ if _hs.get("problems") and is_market_open(now) and _age < 10:
         st.error(f"**{_p['title']}** since {pd.Timestamp(_p['since']):%H:%M} IST",
                  icon="📡")
 
-tab_live, tab_scan, tab_chart, tab_picks, tab_track, tab_alerts, tab_model, tab_settings = st.tabs(
-    ["Live watchlist", "🔥 Market scanner", "Charts", "Today's picks", "Track record", "Alert history",
-     "Model performance", "⚙️ Settings"])
+tab_trades, tab_live, tab_scan, tab_chart, tab_picks, tab_track, tab_alerts, tab_model, tab_settings = st.tabs(
+    ["📈 Intraday trades", "Live watchlist", "🔥 Market scanner", "Charts", "Daily picks (off)", "Picks record",
+     "Alert history", "Model performance", "⚙️ Settings"])
+
+
+# ---------------------------------------------------------------- intraday trades
+with tab_trades:
+    from src import trader as _trd
+    _cost = _trd.cost_pct(cfg)
+    _label, _why = _trd.mode_label(cfg)
+    st.subheader("Intraday trade signals")
+    st.caption("Entry when a stock's verdict turns BUY (long) or SELL (short); exit at the stop-loss, target, "
+               "a reversed signal, the model turning, or the square-off time, whichever comes first. "
+               f"Net = after {_cost:.2f}% round-trip costs. Nothing here places orders.")
+    if _label == "PAPER":
+        st.warning(f"Signals are **paper trades** until the forward record proves itself: {_why}.", icon="🧪")
+    else:
+        st.success(f"Signals are marked LIVE: {_why}. Still your decision; not investment advice.", icon="⚡")
+    try:
+        _td = json.loads(_trd.LIVE_FILE.read_text())
+    except Exception:
+        _td = None
+    _today = _td if _td and _td.get("session") == str(now.date()) else {}
+    _opn, _cls = _today.get("open", []), _today.get("closed", [])
+    if _opn:
+        st.markdown("**Open positions**")
+        _o = pd.DataFrame(_opn)
+        _o["ticker"] = _o["ticker"].map(short)
+        _o["net now %"] = _o["pnl_pct"] - _cost
+        _o["entry_time"] = pd.to_datetime(_o["entry_time"]).dt.strftime("%H:%M")
+        st.dataframe(_o[["ticker", "side", "entry_time", "entry", "price", "stop", "target", "net now %"]]
+                     .rename(columns={"ticker": "Stock", "side": "Side", "entry_time": "Entered", "entry": "Entry ₹",
+                                      "price": "Now ₹", "stop": "Stop ₹", "target": "Target ₹"}),
+                     hide_index=True, width="stretch",
+                     column_config={"net now %": st.column_config.NumberColumn(format="%+.2f")})
+    if _cls:
+        st.markdown("**Closed today**")
+        _c = pd.DataFrame(_cls)
+        _c["ticker"] = _c["ticker"].map(short)
+        _c["reason"] = _c["reason"].map(lambda r: _trd.REASON_TEXT.get(r, r))
+        for col in ("entry_time", "exit_time"):
+            _c[col] = pd.to_datetime(_c[col]).dt.strftime("%H:%M")
+        st.dataframe(_c[["ticker", "side", "entry_time", "entry", "exit_time", "exit", "reason", "net_pct"]]
+                     .rename(columns={"ticker": "Stock", "side": "Side", "entry_time": "In", "entry": "Entry ₹",
+                                      "exit_time": "Out", "exit": "Exit ₹", "reason": "Exit reason",
+                                      "net_pct": "Net %"}),
+                     hide_index=True, width="stretch",
+                     column_config={"Net %": st.column_config.NumberColumn(format="%+.2f")})
+    if not _opn and not _cls:
+        st.info("No trades today yet. Entries are taken between "
+                f"{_trd.settings(cfg)['start_after']} and {_trd.settings(cfg)['no_new_after']} IST.")
+    _rec = _trd.load_record()
+    st.markdown("**Forward record**")
+    if _rec.empty:
+        st.caption("No closed trades yet. Check the rules on past data first with `python app.py backtest`.")
+    else:
+        _st = _trd.stats(_rec)
+        k = st.columns(4)
+        k[0].metric("Trades", f"{_st['trades']}", f"{_st['sessions']} sessions", delta_color="off")
+        k[1].metric("Avg per trade, net", f"{_st['avg_net_pct']:+.3f}%")
+        k[2].metric("Winners", f"{_st['win_rate'] * 100:.0f}%")
+        k[3].metric("Total, net", f"{_st['sum_net_pct']:+.1f}%", help="Sum of every trade's net return.")
+        _cum = _rec.sort_values("exit_time").assign(cum=lambda d: d["net_pct"].astype(float).cumsum())
+        fig = go.Figure(go.Scatter(x=list(range(1, len(_cum) + 1)), y=_cum["cum"], mode="lines",
+                                   line=dict(color=LINE, width=2),
+                                   hovertemplate="Trade %{x}<br>Cumulative %{y:+.2f}% net<extra></extra>"))
+        fig.add_hline(y=0, line=dict(color=MUTED, width=1))
+        fig.update_layout(title="Cumulative net return (% per trade, summed)", height=320,
+                          margin=dict(l=10, r=10, t=50, b=10), showlegend=False,
+                          yaxis=dict(ticksuffix="%", gridcolor="rgba(128,128,128,0.15)"),
+                          xaxis=dict(title="trade #", showgrid=False))
+        st.plotly_chart(fig, width="stretch")
+        st.dataframe(pd.DataFrame([{"Side": k, "Trades": v["trades"], "Avg net %": v["avg_net_pct"],
+                                    "Winners %": v["win_rate"] * 100} for k, v in _st["by_side"].items()]),
+                     hide_index=True, column_config={"Avg net %": st.column_config.NumberColumn(format="%+.3f"),
+                                                     "Winners %": st.column_config.NumberColumn(format="%.0f")})
 
 
 # ---------------------------------------------------------------- live table

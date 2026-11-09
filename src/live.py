@@ -36,6 +36,8 @@ from .market import (CLOSE, OPEN, holiday_calendar_ok, is_market_open, is_tradin
 from .picks import compute_picks, format_saved
 from .pickwatch import PickWatch, format_event
 from .scanner import Scanner
+from .trader import Trader
+from . import trader as trd
 
 log = logging.getLogger(__name__)
 ENGINE_STATE = STATE_DIR / "engine_state.json"
@@ -97,6 +99,7 @@ class LiveEngine:
         self._stream_token = None
         self.scanner = Scanner(cfg)
         self.pickwatch = PickWatch(cfg)
+        self.trader = Trader(cfg)
         self.health = FeedMonitor(cfg)
         self.board = LiveBoard(cfg, self.get_state, self.set_state)
 
@@ -328,7 +331,9 @@ class LiveEngine:
             if saved.get("day") == today:
                 self.last_verdict.update(saved.get("verdicts", {}))
         before = dict(self.last_verdict)
-        to_send += vd.changes(state, self.last_verdict, self.cfg.get("verdict"))
+        verdict_alerts = vd.changes(state, self.last_verdict, self.cfg.get("verdict"))
+        if not self._trading_on():  # with trading on, entry/exit messages replace "BUY NOW" alerts
+            to_send += verdict_alerts
         if self.last_verdict != before:
             self.set_state("last_verdict", {"day": today, "verdicts": dict(self.last_verdict)})
 
@@ -349,9 +354,44 @@ class LiveEngine:
                  now.strftime("%H:%M:%S"), LAST_SOURCE.get("source"), len(state), len(all_raw), len(to_send),
                  len(sent), "logged (muted)" if muted else "sent")
         self.health.ok("scan", now)
+        self.trade(now, state=state, intra=intra)
         self.maybe_send_picks(now, intra)
         self.track_picks(now, intra=intra, prices={t: r["price"] for t, r in state.items()})
         return state
+
+    # ------------------------------------------------------------ intraday trade signals
+    def _trading_on(self) -> bool:
+        tr = getattr(self, "trader", None)
+        return tr is not None and tr.enabled()
+
+    def model_ok(self) -> bool:
+        ml = self.cfg["signals"]["ml"]
+        return bool(ml.get("enabled", True) and self.imodel_auc is not None
+                    and self.imodel_auc >= ml.get("min_test_auc", 0.52))
+
+    def trade(self, now: datetime, state: dict | None = None, intra: dict | None = None,
+              prices: dict | None = None):
+        """Entry and exit signals -> Telegram (sent even when alerts are muted: they are trades)."""
+        if not self._trading_on():
+            return
+        try:
+            events = []
+            if intra:
+                events += self.trader.on_bars(intra, now)
+            if state:
+                events += self.trader.on_scan(state, now, self.model_ok(), self.cfg["signals"]["ml"])
+                prices = {**{t: r["price"] for t, r in state.items()}, **(prices or {})}
+            if prices:
+                events += self.trader.on_prices(prices, now)
+        except Exception as e:
+            log.exception("Intraday trade tracking failed: %s", e)
+            return
+        cost = trd.cost_pct(self.cfg)
+        for e in events:
+            p = e["pos"]
+            log.info("Trade %s: %s %s at %s%s", e["type"], p["side"], p["ticker"],
+                     p.get("exit") or p["entry"], f" ({p['reason']}, {p['net_pct']:+.2f}% net)" if e["type"] == "exit" else "")
+            send_telegram(self.cfg, trd.format_event(e, cost))
 
     # ------------------------------------------------------------ live pick tracking
     def track_picks(self, now: datetime, intra: dict | None = None, prices: dict | None = None):
@@ -419,6 +459,7 @@ class LiveEngine:
         self.health.ok("ltp", now)
         self.health.prices({t: p["price"] for t, p in px.items()}, now)
         self.live_px.update(px)
+        self.trade(now, prices={t: p["price"] for t, p in px.items()})
         self.track_picks(now, prices={t: p["price"] for t, p in px.items()})
         sc = self.cfg["signals"]
         sigs = []
@@ -514,7 +555,8 @@ class LiveEngine:
                 log.info("Picks scored: %s", [(r["ticker"], r.get("outcome"), r.get("net_ret_pct")) for r in rows])
             if rc.get("eod_summary", True):
                 send_telegram(self.cfg, eod_summary(self.cfg, self.daily, self.mkt, intra, self.idx,
-                                                    alerts_today(now.date()), rows, next_open(now)))
+                                                    alerts_today(now.date()), rows, next_open(now),
+                                                    trades_text=trd.format_session(self.trader.data, now)))
         except Exception as e:
             log.exception("End-of-day job failed: %s", e)
         return True
@@ -589,7 +631,9 @@ class LiveEngine:
             self.imodel_auc = mdl.edge_auc(self.imodel["metrics"])
             lines = ["🧠 Training finished (walk-forward test, 0.50 = chance)."]
             for name in ("daily", "intraday"):
-                m = res[name]
+                m = res.get(name)
+                if not m:
+                    continue
                 state = "updated" if m.get("promoted") else "kept the previous model"
                 wl_auc = (f", {m['auc_watchlist']:.3f} on your watchlist (trained on {m['universe_size']} stocks)"
                           if m.get("auc_watchlist") is not None else "")
@@ -614,7 +658,7 @@ class LiveEngine:
             self.alerts.cfg = self.cfg
             if (self.cfg.get("scanner") or {}).get("universe") != self.scanner.name:
                 self.scanner._day = None  # new universe: reload list + baseline at the next scan
-            self.scanner.cfg = self.pickwatch.cfg = self.health.cfg = self.board.cfg = self.cfg
+            self.scanner.cfg = self.pickwatch.cfg = self.health.cfg = self.board.cfg = self.trader.cfg = self.cfg
             _holidays.cache_clear()  # extra_holidays may have changed
             if self.cfg["watchlist"] != self.wl:
                 self.wl, self.daily_date = self.cfg["watchlist"], None
@@ -691,7 +735,8 @@ class LiveEngine:
     # ------------------------------------------------------------ live board (pinned message)
     def board_text(self, now: datetime, closed: bool = False) -> str:
         return format_board(getattr(self, "_latest", None), self.scanner.result, self.pickwatch.data,
-                            self.health.summary(), now, self.pickwatch.cost, closed=closed)
+                            self.health.summary(), now, self.pickwatch.cost, closed=closed,
+                            trades=self.trader.data)
 
     def maybe_update_board(self, now: datetime, force_new: bool = False) -> bool:
         if not self.board.enabled() or not getattr(self, "_latest", None):
@@ -801,6 +846,8 @@ class LiveEngine:
                 self.stop_stream()
                 if is_trading_day(now) and now.time() > CLOSE and self.pickwatch.open_tickers():
                     self.pickwatch.end_session(now)
+                for e in (self.trader.end_session(now) if self._trading_on() else []):
+                    send_telegram(self.cfg, trd.format_event(e, trd.cost_pct(self.cfg)))
                 self.maybe_close_board(now)
                 self.warm_up_scanner(now)
                 self.maybe_upstox_reminder(now)

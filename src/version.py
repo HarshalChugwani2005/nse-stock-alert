@@ -15,6 +15,8 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 CHECK_SECONDS = 300
+RESTART_HOW = ("Restart the engine to load it: on a server  bash deploy/update.sh --restart ; "
+               "on the PC  Ctrl+C, then start.bat.")
 
 
 def source_files(root: Path = ROOT) -> list[Path]:
@@ -102,14 +104,14 @@ class CodeWatch:
                     disk, describe(self.running))
         return ("♻️ <b>New code on disk</b>, not loaded yet.\n"
                 f"Running: {describe(self.running)}\nOn disk: {disk}\n"
-                "Restart the engine (Ctrl+C, then start.bat) to load it.")
+                + RESTART_HOW)
 
     def status_text(self) -> str:
         """For /version and /status."""
         fp, info = self.disk()
         lines = [f"Running: {describe(self.running)}"]
         if fp != self.running_fp:
-            lines.append(f"⚠️ On disk: {describe(info)}. Restart the engine to load it.")
+            lines.append(f"⚠️ On disk: {describe(info)}. {RESTART_HOW}")
         else:
             lines.append("Code on disk is the same: nothing to restart.")
         return "\n".join(lines)

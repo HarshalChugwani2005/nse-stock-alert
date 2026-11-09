@@ -346,6 +346,68 @@ months and compare the forward record with the back-test before using real money
 - **Picks need an edge:** `daily_picks.require_model_edge` is on by default, so no picks are sent while
   the daily model's walk-forward AUC on your watchlist is below `min_test_auc`.
 
+## Run it on a server (24/7, without your PC)
+
+The engine only needs a small always-on Linux machine; Telegram, `/upstox` and the dashboard work
+from your phone. Files for this are in `deploy/`.
+
+**1. Get a server.** Ubuntu 24.04, 4 GB RAM recommended (2 GB works: the nightly model training
+peaks at about 1.3 GB on top of the engine, and setup adds swap), about 10 GB of disk, in India (Mumbai / Hyderabad / Bangalore) for the lowest delay
+to Upstox. For example AWS Lightsail, DigitalOcean, or Oracle Cloud's Always Free tier (ARM). Note its
+public IP and log in with `ssh root@<ip>`, then create a normal user for the app:
+
+```bash
+adduser nse && usermod -aG sudo nse && su - nse
+```
+
+**2. Give the server read access to the (private) repository** with a deploy key:
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 && cat ~/.ssh/id_ed25519.pub
+```
+
+Copy the printed line into a file `server.pub` on your PC, then on the PC:
+`gh repo deploy-key add server.pub --title "nse server"` (read-only). Back on the server:
+
+```bash
+git clone git@github.com:HarshalChugwani2005/nse-stock-alert.git && cd nse-stock-alert
+```
+
+**3. Move your data from the PC** (history, models, trade record, Telegram/Upstox keys), so nothing has to be
+downloaded or retrained. On the PC, **stop the engine first** (two engines send every alert twice):
+close any `start.bat` window and run `uninstall_autostart.bat` (removes the autostart and stops a hidden
+engine). Then in PowerShell in the project folder:
+
+```powershell
+tar -czf nse-data.tgz data models .env
+scp nse-data.tgz nse@<ip>:~/nse-stock-alert/
+```
+
+On the server: `cd ~/nse-stock-alert && tar -xzf nse-data.tgz && rm nse-data.tgz`
+
+**4. Install and start** (Python 3.13, packages, IST clock, swap on small machines, two services that
+start at boot and restart after a crash; the tests run first):
+
+```bash
+bash deploy/setup.sh
+```
+
+Telegram gets "NSE alert bot started … Code: <commit>". Check any time with `systemctl status nse-engine`
+or `tail -f logs/app.log`.
+
+**Daily Upstox login from the phone:** tap the link in the 08:30 reminder, log in; the page after login
+won't load (it points at 127.0.0.1) – copy its address and send `/upstox <address>` to the bot.
+
+**Dashboard.** It has no password and can change settings, so it is never on a public address:
+- from a PC: `ssh -L 8501:127.0.0.1:8501 nse@<ip>`, then open http://localhost:8501;
+- from the phone: install [Tailscale](https://tailscale.com) on the server (`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`)
+  and the phone, then `DASHBOARD_ADDRESS=$(tailscale ip -4) bash deploy/setup.sh` and open
+  `http://<tailscale ip>:8501` on the phone.
+
+**Updating** after you merge to `main`: `bash deploy/update.sh` on the server. It pulls, installs new
+packages, runs the tests and restarts only if they pass; settings you changed in the dashboard are kept.
+The bot also tells you when code on disk is newer than what's running (`/version`).
+
 ## Honest limitations
 
 - **Without the daily Upstox login there are no live prices**, only 5-minute bars. Daily history is
@@ -387,6 +449,9 @@ src/swing.py                 monthly momentum swing portfolio: ranking, rebalanc
 src/trader.py                intraday trade signals: entries, exits, square-off, forward record, back-test
 src/intraday_research.py     intraday setup research: ORB, gaps, relative strength, volume spikes, VWAP pullbacks
 src/version.py               which code is running; warns when the code on disk changed (restart needed)
+deploy/setup.sh              one-time Linux server setup: Python 3.13, packages, IST clock, systemd services
+deploy/update.sh             pull, test, restart on the server
+deploy/*.service             systemd units for the engine and the dashboard
 src/picks.py                 daily buy candidates
 src/pickwatch.py             live tracking of today's picks (target/stop messages)
 src/tracking.py              picks paper-trading record

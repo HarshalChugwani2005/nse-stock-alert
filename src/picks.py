@@ -1,7 +1,8 @@
 """Daily intraday buy candidates.
 
-Score = daily model's P(today closes above today's open), computed from data
-up to yesterday's close, then filtered with what the first minutes of today
+Score = daily model's P(this stock's pick trade beats the median stock's), computed from
+data up to yesterday's close and ranked against the whole training universe
+(cross-sectional features), then filtered with what the first minutes of today
 show (trading above VWAP, not gapping up too far) and ranked.
 Entry, stop-loss and target come from the stock's own volatility (ATR).
 
@@ -19,7 +20,7 @@ import pandas as pd
 
 from . import model as mdl
 from .config import STATE_DIR
-from .features import daily_features, intraday_features
+from .features import add_cross_sectional, daily_features, intraday_features
 from .market import CLOSE, is_market_open, is_trading_day, next_open, now_ist, session_finished_today
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,28 @@ def target_session(now):
 def completed_daily(df: pd.DataFrame, today) -> pd.DataFrame:
     """Drop today's still-forming daily bar so features reflect yesterday's close."""
     return df[df.index.date < today] if not df.empty else df
+
+
+_UNIVERSE_CACHE: dict = {}  # {"key": (date, include_today), "data": {ticker: daily df}}
+
+
+def universe_daily(cfg: dict, have: set[str]) -> dict[str, pd.DataFrame]:
+    """Daily bars for the training universe (minus stocks already loaded), as ranking context.
+    Served from the local store (only missing days are downloaded), cached for the day."""
+    now = now_ist()
+    key = (now.date(), session_finished_today(now))
+    if _UNIVERSE_CACHE.get("key") != key:
+        from . import upstox
+        from .data import get_daily
+        tickers = [t for t in mdl.training_tickers(cfg) if t not in set(cfg.get("watchlist", []))]
+        try:
+            with upstox.background():  # leave Upstox rate headroom for live scans
+                data = get_daily(tickers, years=3) if tickers else {}  # 3y: EMA200 settles like in training
+        except Exception as e:
+            log.warning("Universe daily data unavailable (%s); ranking within the watchlist only.", e)
+            data = {}
+        _UNIVERSE_CACHE.update(key=key, data=data)
+    return {t: df for t, df in _UNIVERSE_CACHE["data"].items() if t not in have}
 
 
 def compute_picks(cfg: dict, daily: dict, mkt: pd.DataFrame | None,
@@ -64,25 +87,43 @@ def compute_picks(cfg: dict, daily: dict, mkt: pd.DataFrame | None,
     mkt_c = usable(mkt) if mkt is not None else None
     if include_today and mkt_c is not None and not mkt_c.empty and mkt_c.index[-1].date() != today:
         log.warning("Market index has no bar for today yet; market features use the previous day.")
-    rows = []
-    for t, df in daily.items():
+    def last_row(t, df, warn):
         d = usable(df)
-        if len(d) < 220:
-            continue
+        if d is None or len(d) < 220:
+            return None
         if include_today and d.index[-1].date() != today:
-            log.warning("Skipping %s: Upstox has no final daily bar for today yet", t)
-            continue
-        f = daily_features(d, mkt_c)
-        last = f.iloc[[-1]]
-        prob = float(mdl.predict(bundle, last)[0])
-        r = last.iloc[0]
+            if warn:
+                log.warning("Skipping %s: Upstox has no final daily bar for today yet", t)
+            return None
+        return daily_features(d, mkt_c).iloc[[-1]].assign(ticker=t)
+
+    # The model ranks each stock against the whole training universe on the same day
+    # (cross-sectional features), so score the watchlist inside that universe.
+    lasts = [x for t, df in daily.items() if (x := last_row(t, df, True)) is not None]
+    if not lasts:
+        raise RuntimeError("No watchlist stock has enough daily history to score.")
+    ctx = [x for t, df in universe_daily(cfg, set(daily)).items() if (x := last_row(t, df, False)) is not None]
+    panel = pd.concat(lasts + ctx)
+    newest = panel.index.max()
+    panel = panel[panel.index == newest]  # one day: stocks missing that bar can't be ranked with it
+    if len(panel) < 50:
+        log.warning("Ranking against only %d stocks (universe data missing); picks are less reliable.",
+                    len(panel))
+    add_cross_sectional(panel, mdl.sector_map(cfg))
+    wl_rows = panel[panel["ticker"].isin(list(daily))]
+    probs = dict(zip(wl_rows["ticker"], mdl.predict(bundle, wl_rows)))
+
+    rows = []
+    for _, r in wl_rows.iterrows():
+        t = r["ticker"]
+        prob = float(probs[t])
         row = {"ticker": t, "prob": prob, "prev_close": float(r["Close"]), "atr": float(r["atr"]),
                "rsi_daily": float(r["rsi"]), "trend_up": bool(r["ema20"] > r["ema50"]),
                "price": float(r["Close"]), "gap_pct": np.nan, "above_vwap": None, "p30": None}
         if live and intra and t in intra and not intra[t].empty:
             idf = intra[t][intra[t].index.date == today]
             if not idf.empty:
-                fi = intraday_features(intra[t]).loc[idf.index]
+                fi = intraday_features(intra[t], intra.get(cfg.get("market_index", "^NSEI"))).loc[idf.index]
                 lr = fi.iloc[-1]
                 row["price"] = float(live_prices.get(t) or lr["Close"])
                 row["gap_pct"] = float(idf["Open"].iloc[0] / r["Close"] - 1) * 100
@@ -130,15 +171,29 @@ def compute_picks(cfg: dict, daily: dict, mkt: pd.DataFrame | None,
 
 
 def model_edge(metrics: dict | None, cfg: dict) -> tuple[bool, str]:
-    """Has the daily model shown any out-of-sample skill? Returns (ok, explanation)."""
-    min_auc = float(cfg["daily_picks"].get("min_test_auc", 0.52))
+    """Would the model's picks have made money in the walk-forward test? Returns (ok, explanation).
+    Needs: its top picks' average net return (after costs) >= min_edge_net_pct AND better than
+    simply taking every watchlist stock. Models from before the profit test fall back to AUC."""
+    dp = cfg["daily_picks"]
     if not metrics:
         return False, "no model metrics"
-    auc = mdl.edge_auc(metrics) or 0.0
-    where = " on your watchlist" if metrics.get("auc_watchlist") is not None else ""
-    if not auc >= min_auc:
-        return False, f"daily model test AUC{where} {auc:.3f} is below {min_auc:.2f}"
-    return True, f"daily model test AUC{where} {auc:.3f}"
+    net = metrics.get("picks_net_pct")
+    if net is None:  # older model: AUC rule
+        min_auc = float(dp.get("min_test_auc", 0.52))
+        auc = mdl.edge_auc(metrics) or 0.0
+        if not auc >= min_auc:
+            return False, f"daily model test AUC {auc:.3f} is below {min_auc:.2f}"
+        return True, f"daily model test AUC {auc:.3f}"
+    base = metrics.get("all_net_pct")
+    min_net = float(dp.get("min_edge_net_pct", 0.0))
+    detail = (f"in the walk-forward test its top {metrics.get('top_n', 5)} picks averaged {net:+.3f}% "
+              f"per trade after costs (win rate {metrics.get('picks_win_rate', 0) * 100:.0f}%, "
+              f"{metrics.get('picks_trades', 0)} trades) vs {base:+.3f}% for all watchlist stocks")
+    if net < min_net:
+        return False, f"{detail}; needs ≥ {min_net:+.2f}%"
+    if base is not None and net <= base:
+        return False, f"{detail}; no better than picking at random"
+    return True, detail
 
 
 def format_picks(picks: list[dict], metrics: dict | None = None, *, when=None, session=None,
@@ -163,11 +218,15 @@ def format_picks(picks: list[dict], metrics: dict | None = None, *, when=None, s
                      f"watchlist (trend, VWAP, RSI filters), not as predictions.")
     entry_label = "Entry" if live else "Ref"
     for i, p in enumerate(picks, 1):
-        extra = f", 30-min P(up) {p['p30'] * 100:.0f}%" if p.get("p30") is not None else ""
+        extra = f", P(beats NIFTY 30m) {p['p30'] * 100:.0f}%" if p.get("p30") is not None else ""
         lines.append(f"{i}. <b>{p['ticker'].replace('.NS', '')}</b>  score {p['score'] * 100:.0f}%{extra}\n"
                      f"   {entry_label} ₹{p['entry']:,.2f} | SL ₹{p['stop']:,.2f} | "
                      f"Target ₹{p['target']:,.2f}")
-    if metrics:
+    if metrics and metrics.get("picks_net_pct") is not None:
+        lines.append(f"\n<i>Model back-test (unseen data {metrics['test_period']}): top {metrics.get('top_n', 5)} "
+                     f"picks/day averaged {metrics['picks_net_pct']:+.2f}% per trade after costs vs "
+                     f"{metrics['all_net_pct']:+.2f}% for every watchlist stock.</i>")
+    elif metrics:
         lines.append(f"\n<i>Model back-test (unseen data {metrics['test_period']}): top-20% picks closed green "
                      f"{metrics['up_rate_top20pct'] * 100:.0f}% of the time vs {metrics['up_rate_all'] * 100:.0f}% "
                      f"for all stocks.</i>")

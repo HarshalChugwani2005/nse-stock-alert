@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 
-from src import live, scanner, upstox
+from src import alerts, live, scanner, upstox
 from src.config import load_config
 from src.market import IST
 
@@ -51,6 +51,7 @@ def test_full_session(sandbox, monkeypatch):
     cfg["scanner"].update(enabled=True, max_promoted=5, alert=True)
     clock = {"now": at("11:00:00")}
     monkeypatch.setattr(live, "now_ist", lambda: clock["now"])
+    monkeypatch.setattr(alerts, "now_ist", lambda: clock["now"])
     monkeypatch.setattr(live.mdl, "load", lambda name: None)
     fetched = []
 
@@ -81,7 +82,7 @@ def test_full_session(sandbox, monkeypatch):
     # 2. the bar scan now covers the promoted stock; the snapshot marks it
     eng.fast_tick(client)
     state = eng.tick()
-    assert fetched[-1] == ["TCS.NS", "HOT.NS"] and state["HOT.NS"]["promoted"] is True
+    assert fetched[-1] == ["TCS.NS", "HOT.NS", "^NSEI"] and state["HOT.NS"]["promoted"] is True
     assert json.loads(live.LATEST_FILE.read_text())["stocks"]["HOT.NS"]["price"] == 110.0
 
     # 3. TCS reaches its target on a live price -> one pick message
@@ -114,3 +115,18 @@ def test_full_session(sandbox, monkeypatch):
     eng.fast_tick(client)
     eng.health.check(clock["now"])
     assert "Upstox not logged in" in sent[-1] and "api.upstox.com" in sent[-1]
+
+    # 6. today's verdicts are saved: a restart later the same day (past the 30-min cooldown)
+    #    doesn't re-announce every stock's current BUY/SELL
+    monkeypatch.setattr(live.vd, "decide", lambda *a, **k: {"action": "BUY", "score": 4, "reasons": ["x"],
+                                                           "stop": 99.0, "target": 103.0})
+    clock["now"] = at("12:00:00")
+    n = len(sent)
+    eng.tick()
+    assert any("BUY NOW" in m for m in sent[n:])                 # verdict changed AVOID -> BUY
+    assert json.loads(live.ENGINE_STATE.read_text())["last_verdict"]["verdicts"]["TCS.NS"] == "BUY"
+    eng.last_verdict.clear()                                      # = engine restarted
+    clock["now"] = at("13:00:00")
+    n = len(sent)
+    eng.tick()
+    assert not any("BUY NOW" in m for m in sent[n:])

@@ -149,7 +149,7 @@ def _rows_from_snapshot(snap: dict) -> list[dict]:
                      "Why": ", ".join(v.get("reasons") or []),
                      "Price ₹": r["price"], "Day %": r.get("day_chg_pct"),
                      "vs VWAP %": (r["price"] / r["vwap"] - 1) * 100 if r.get("vwap") else np.nan,
-                     "RSI (5m)": r["rsi"], "Vol ×avg": r.get("vol_ratio"), "P(up 30m)": r.get("p_up_30m"),
+                     "RSI (5m)": r["rsi"], "Vol ×avg": r.get("vol_ratio"), "P(beats NIFTY 30m)": r.get("p_up_30m"),
                      "Last bar": pd.Timestamp(r["bar_time"]).strftime("%d %b %H:%M"),
                      "Signals now": " · ".join(r.get("signals") or [])})
     return rows
@@ -161,7 +161,7 @@ def _rows_from_bars() -> list[dict]:
 
 @st.cache_data(ttl=1800, max_entries=4, show_spinner=False)
 def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
-    data = intraday(tuple(WL))
+    data = intraday(tuple(WL) + (IDX,))
     dd = daily(tuple(WL))
     today = now_ist().date()
     rows = []
@@ -169,7 +169,7 @@ def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
         df = data.get(t)
         if df is None or df.empty:
             continue
-        f = intraday_features(df)
+        f = intraday_features(df, data.get(IDX))
         n = f.iloc[-1]
         d = dd.get(t)
         prev = float(d[d.index.date < today]["Close"].iloc[-1]) if d is not None and len(d) else np.nan
@@ -185,7 +185,7 @@ def _rows_from_bars_cached(_wl: tuple, bucket: int, _imodel) -> list[dict]:
                      "SL ₹": v["stop"], "Target ₹": v["target"], "Why": ", ".join(v["reasons"]),
                      "Price ₹": n["Close"], "Day %": (n["Close"] / prev - 1) * 100,
                      "vs VWAP %": n["dist_vwap"] * 100, "RSI (5m)": n["rsi"],
-                     "Vol ×avg": n["vol_ratio"], "P(up 30m)": p, "Last bar": n.name.strftime("%d %b %H:%M")})
+                     "Vol ×avg": n["vol_ratio"], "P(beats NIFTY 30m)": p, "Last bar": n.name.strftime("%d %b %H:%M")})
     return rows
 
 
@@ -242,7 +242,7 @@ def live_table():
             "vs VWAP %": st.column_config.NumberColumn(format="%+.2f"),
             "RSI (5m)": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f"),
             "Vol ×avg": st.column_config.NumberColumn(format="%.1f"),
-            "P(up 30m)": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f"),
+            "P(beats NIFTY 30m)": st.column_config.ProgressColumn(min_value=0, max_value=1, format="%.2f"),
         })
 
 
@@ -419,7 +419,7 @@ with tab_picks:
             pt["Stock"] = pt["ticker"].map(short)
             pt["R:R"] = (pt["target"] - pt["entry"]) / (pt["entry"] - pt["stop"])
             st.dataframe(pt[["Stock", "score", "prob", "p30", "entry", "stop", "target", "R:R", "gap_pct"]]
-                         .rename(columns={"score": "Score", "prob": "P(green day)", "p30": "P(up 30m)",
+                         .rename(columns={"score": "Score", "prob": "P(beats median stock)", "p30": "P(beats NIFTY 30m)",
                                           "entry": "Entry ₹", "stop": "Stop ₹", "target": "Target ₹",
                                           "gap_pct": "Gap %"}),
                          hide_index=True, width="stretch")
@@ -429,6 +429,83 @@ with tab_picks:
             st.dataframe(pd.DataFrame(pj["all_scored"]), hide_index=True, width="stretch")
     else:
         st.info("No picks generated yet today.")
+
+    # ------------------------------------------------------------ swing portfolio
+    st.divider()
+    from src import research as _research
+    from src import swing as _swing
+    sw_cfg = cfg.get("swing") or {}
+    st.subheader(f"Swing portfolio ({sw_cfg.get('strategy', 'momentum 12-1m')})")
+    st.caption(f"Every {sw_cfg.get('hold_days', 20)} sessions, after the close, the engine ranks the training "
+               f"universe and posts the top {sw_cfg.get('top_n', 10)} to Telegram: buy at the next open, equal "
+               "amounts, hold until the next rebalance (delivery trades). Chosen with `python app.py research`. "
+               "Paper-trade it first; not investment advice.")
+    sw_port = _swing.load_portfolio()
+    if sw_port:
+        st.write(f"Held since **{pd.Timestamp(sw_port['entry_session']):%a %d %b %Y}** · next rebalance after "
+                 f"the close of **{pd.Timestamp(sw_port['next_signal']):%a %d %b %Y}**")
+        if not sw_port.get("edge_ok", True):
+            st.warning(f"No proven back-test edge ({sw_port.get('edge_why')}).", icon="⚠️")
+        mom = str(sw_port.get("strategy", "")).startswith("momentum")
+        rows = [{"Stock": short(x["ticker"]), "Sector": x.get("sector", ""),
+                 ("Momentum %" if mom else "Score"): x["score"] * 100 if mom else x["score"],
+                 "Entry ₹": x.get("entry"), "Last close ₹": x.get("last"),
+                 "P&L % (before costs)": ((x["last"] / x["entry"] - 1) * 100) if x.get("entry") and x.get("last")
+                 else None}
+                for x in sw_port["holdings"]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     column_config={"Entry ₹": st.column_config.NumberColumn(format="%.2f"),
+                                    "Last close ₹": st.column_config.NumberColumn(format="%.2f"),
+                                    "Momentum %": st.column_config.NumberColumn(format="%+.0f"),
+                                    "P&L % (before costs)": st.column_config.NumberColumn(format="%+.2f")})
+        if any(x.get("entry") is None for x in sw_port["holdings"]):
+            st.caption("Entry prices fill in from the entry session's opening prices after its close.")
+    else:
+        st.info("No swing portfolio yet: the engine builds one after the close (16:00 IST) on a trading day. "
+                "Preview today's ranking with `python app.py swing`.")
+    sw_rec = _swing.load_record()
+    if not sw_rec.empty:
+        net = pd.to_numeric(sw_rec["net_pct"], errors="coerce")
+        bench = pd.to_numeric(sw_rec["bench_pct"], errors="coerce")
+        st.markdown(f"**Forward record (paper):** {len(sw_rec)} period(s), {net.mean():+.2f}% per period after "
+                    f"costs vs {bench.mean():+.2f}% for all stocks; beat them in {(net > bench).sum()}/{len(sw_rec)}.")
+        st.dataframe(sw_rec, hide_index=True, width="stretch")
+    try:
+        sw_bt = json.loads(_swing.BACKTEST_FILE.read_text())
+    except Exception:
+        sw_bt = None
+    if sw_bt:
+        spans = [(f"{sw_bt['before'].get('from', '')[:7]} to {sw_bt['split'][:7]} (not used to choose it)",
+                  sw_bt["before"]), (f"{sw_bt['split'][:7]} to {sw_bt['after'].get('to', '')[:7]}", sw_bt["after"])]
+        st.markdown(f"**Back-test** (top {sw_bt['top_n']} of {sw_bt['universe_size']} stocks, {sw_bt['cost_pct']}% "
+                    f"round-trip costs, averaged over {sw_bt['calendars']} rebalance calendars, computed "
+                    f"{pd.Timestamp(sw_bt['computed_at']):%d %b %Y})")
+        st.dataframe(pd.DataFrame([{"Period": name, "Strategy %/yr": x.get("net_pct_per_year"),
+                                    "All stocks %/yr": x.get("bench_pct_per_year"),
+                                    "Calendars beating all stocks": x.get("calendars_beating_bench"),
+                                    "Max drawdown %": x.get("max_drawdown_pct"),
+                                    "Worst period %": x.get("worst_period_pct")} for name, x in spans if x]),
+                     hide_index=True, width="stretch")
+        by_year = pd.DataFrame(sw_bt.get("by_year", {})).T.rename(
+            columns={"net_pct_per_year": "Strategy %/yr", "bench_pct_per_year": "All stocks %/yr"})
+        if not by_year.empty:
+            st.bar_chart(by_year, stack=False)
+        st.caption("Compounded yearly returns. The universe is today's index members, so stocks that fell out of the "
+                   "index are missing (survivorship bias): the back-test flatters both columns, momentum most. "
+                   "Momentum can also fall hard when the market turns (see the worst period).")
+    if _research.RESULTS_FILE.exists():
+        with st.expander("Strategy research: every algorithm on the same test (`python app.py research`)"):
+            rr = json.loads(_research.RESULTS_FILE.read_text())
+            st.caption(f"Walk-forward test {rr['test_span']}, top {rr['top_n']} of {rr['universe_size']} stocks, "
+                       f"costs {rr['costs_pct_round_trip']}. Ranked on periods 1-3; P4 never used to rank. "
+                       f"Run {pd.Timestamp(rr['generated_at']):%d %b %Y %H:%M}.")
+            st.dataframe(pd.DataFrame([{"Strategy": r["strategy"], "Hold (days)": r["hold_days"],
+                                        "Net %/yr P1-3": r["select"].get("net_pct_per_year"),
+                                        "All stocks %/yr P1-3": r["select"].get("bench_pct_per_year"),
+                                        "t (excess)": r["select"].get("t_stat_excess"),
+                                        "Net %/yr P4": r["confirm"].get("net_pct_per_year"),
+                                        "All stocks %/yr P4": r["confirm"].get("bench_pct_per_year")}
+                                       for r in rr["ranked"]]), hide_index=True, width="stretch")
 
 
 # ---------------------------------------------------------------- track record
@@ -500,16 +577,17 @@ with tab_alerts:
 # ---------------------------------------------------------------- model
 with tab_model:
     st.caption("Walk-forward test: the most recent 40% of history is split into 4 periods, and each is "
-               "predicted by a model trained only on data before it. AUC 0.50 means no skill; short-term "
-               "direction is hard, so 0.52–0.56 is realistic. A retrained model only replaces the current one "
-               "if it isn't worse.")
+               "predicted by a model trained only on data before it. Models are judged on money: the daily "
+               "model by what its top picks would have earned after costs, the intraday model by how much "
+               "its top-ranked stocks beat the NIFTY. A retrained model only replaces the current one if that "
+               "isn't worse. AUC (0.50 = no skill) is shown for reference.")
     from src.store import archive_summary
     _arch = archive_summary(cfg["history"]["intraday_interval"])
     if _arch["sessions"]:
         st.caption(f"Local intraday archive: {_arch['sessions']} sessions ({_arch['first']} to {_arch['last']}) "
                    f"for {_arch['tickers']} stocks – grows every trading day.")
-    for name, label in (("daily", "Daily model — P(next session closes above its open)"),
-                        ("intraday", "Intraday model — P(price higher in 30 min)")):
+    for name, label in (("daily", "Daily model — P(the pick trade makes money after costs)"),
+                        ("intraday", "Intraday model — P(the stock beats the NIFTY over 30 min)")):
         p = MODEL_DIR / f"{name}_metrics.json"
         st.markdown(f"**{label}**")
         if not p.exists():
@@ -528,6 +606,19 @@ with tab_model:
                     f"{(m['up_rate_top20pct'] - m['up_rate_all']) * 100:+.1f} pts vs all")
         k[3].metric("Avg return, top 20%", f"{m['avg_ret_top20pct_pct']:+.3f}%",
                     f"all: {m['avg_ret_all_pct']:+.3f}%", delta_color="off")
+        if m.get("picks_net_pct") is not None:
+            q = st.columns(3)
+            q[0].metric(f"Top {m['top_n']} picks/day: net per trade", f"{m['picks_net_pct']:+.3f}%",
+                        f"{m['picks_net_pct'] - m['all_net_pct']:+.3f} pts vs all watchlist stocks")
+            q[1].metric("Pick win rate", f"{m['picks_win_rate'] * 100:.0f}%", f"{m['picks_trades']} test trades",
+                        delta_color="off")
+            q[2].metric("All watchlist stocks: net per trade", f"{m['all_net_pct']:+.3f}%", delta_color="off")
+        if m.get("top_rel_pct") is not None:
+            q = st.columns(2)
+            q[0].metric("Top 20%: beat the NIFTY by (per 30 min)", f"{m['top_rel_pct']:+.4f}%",
+                        f"all stocks {m['all_rel_pct']:+.4f}%", delta_color="off")
+            if m.get("top_rel_pct_watchlist") is not None:
+                q[1].metric("Same, on your watchlist", f"{m['top_rel_pct_watchlist']:+.4f}%")
         st.caption(f"Test period {m['test_period']} · {m['test_rows']:,} test rows · trained {m['trained_at']}")
         if m.get("folds"):
             st.write("AUC per test period: " + " · ".join(
@@ -686,8 +777,8 @@ with tab_settings:
         dp["stop_atr_mult"] = c2.number_input("Stop = entry − k × ATR", 0.2, 5.0, float(dp["stop_atr_mult"]), 0.1)
         dp["target_atr_mult"] = c3.number_input("Target = entry + k × ATR", 0.2, 10.0, float(dp["target_atr_mult"]), 0.1)
         c1, c2, c3 = st.columns(3)
-        dp["min_test_auc"] = c1.slider("Model counts as having an edge at test AUC ≥", 0.50, 0.60,
-                                       float(dp.get("min_test_auc", 0.52)), 0.005)
+        dp["min_edge_net_pct"] = c1.slider("Model has an edge if its test picks earned ≥ (% per trade, "
+                                           "after costs)", -0.2, 0.5, float(dp.get("min_edge_net_pct", 0.0)), 0.01)
         dp["require_model_edge"] = c2.toggle("Only send picks when the model has an edge",
                                              bool(dp.get("require_model_edge", False)),
                                              help="Off: picks are sent with a warning when the model shows no edge.")

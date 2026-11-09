@@ -112,9 +112,9 @@ def ml_signal(t: str, prob: float | None, price: float, cfg: dict, model_auc: fl
     if prob is None or (model_auc is not None and model_auc < cfg["min_test_auc"]):
         return []
     if prob >= cfg["up_threshold"]:
-        return [_sig(t, "ml", "up", price, f"Model: {prob * 100:.0f}% chance higher in 30 min")]
+        return [_sig(t, "ml", "up", price, f"Model: {prob * 100:.0f}% chance to beat the NIFTY over 30 min")]
     if prob <= cfg["down_threshold"]:
-        return [_sig(t, "ml", "down", price, f"Model: {(1 - prob) * 100:.0f}% chance lower in 30 min")]
+        return [_sig(t, "ml", "down", price, f"Model: {(1 - prob) * 100:.0f}% chance to lag the NIFTY over 30 min")]
     return []
 
 

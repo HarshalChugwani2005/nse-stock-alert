@@ -20,11 +20,14 @@ Credentials: UPSTOX_API_KEY / UPSTOX_API_SECRET in .env; redirect URI in config.
 """
 from __future__ import annotations
 
+import bisect
+import contextlib
 import gzip
 import json
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -39,16 +42,108 @@ from .market import IST, now_ist
 log = logging.getLogger(__name__)
 
 API = "https://api.upstox.com"
-INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz"
 TOKEN_FILE = STATE_DIR / "upstox_token.json"
 DEFAULT_REDIRECT = "http://127.0.0.1:5055/upstox/callback"
-INDEX_KEYS = {"^NSEI": "NSE_INDEX|Nifty 50", "^NSEBANK": "NSE_INDEX|Nifty Bank"}
+INDEX_KEYS = {"^NSEI": "NSE_INDEX|Nifty 50", "^NSEBANK": "NSE_INDEX|Nifty Bank", "^BSESN": "BSE_INDEX|SENSEX"}
 MINUTE_CHUNK_DAYS = 28  # Upstox serves minute candles in windows of at most one month
 DAY_CHUNK_DAYS = 3650   # and daily candles in windows of at most one decade
 TOKEN_EXPIRY = dtime(3, 30)
 LTP_CHUNK = 50          # instruments per LTP request (conservative)
 QUOTE_CHUNK = 100       # instruments per full-quote request (Upstox allows 500)
-MIN_GAP_S = 0.12        # between requests (~8/s, far below Upstox's limits)
+MIN_GAP_S = 0.02        # minimum spacing between any two requests
+
+# Upstox's published limits are 50/s, 500/min and 2000/30 min. Live work may use nearly all of
+# it; background work (training backfills) stops earlier so live scans always have headroom.
+# The no-login candle endpoints refuse bursts well below the published numbers, so background
+# work goes slower still, and any refusal pauses everyone (see _note_refusal).
+RATE_LIMITS = {"live": ((1.0, 40), (60.0, 450), (1800.0, 1850)),
+               "background": ((1.0, 8), (60.0, 240), (1800.0, 1300))}
+_RL_LOCK = threading.Lock()
+_RL_TIMES: list[float] = []
+_PRIORITY = threading.local()
+# After a 429/5xx all requests of the same kind ("public" = no login, "auth") wait until "until";
+# the pause doubles on repeated refusals (max 2 min) and resets after a success.
+_BLOCK = {"public": {"until": 0.0, "backoff": 0.0}, "auth": {"until": 0.0, "backoff": 0.0}}
+MAX_BACKOFF_S = 120.0
+
+
+def _note_refusal(kind: str, status: int, retry_after: str | None = None):
+    with _RL_LOCK:
+        b = _BLOCK[kind]
+        b["backoff"] = min(max(b["backoff"] * 2, 5.0), MAX_BACKOFF_S)
+        try:
+            pause = max(float(retry_after), b["backoff"]) if retry_after else b["backoff"]
+        except ValueError:
+            pause = b["backoff"]
+        until = time.time() + pause
+        if until > b["until"]:
+            b["until"] = until
+            log.warning("Upstox refused a request (%s, %s): pausing %s requests for %.0f s",
+                        status, kind, kind, pause)
+
+
+def _note_success(kind: str):
+    b = _BLOCK[kind]
+    if b["backoff"]:
+        with _RL_LOCK:
+            b["backoff"] = 0.0
+
+
+def _wait_if_blocked(kind: str):
+    while True:
+        wait = _BLOCK[kind]["until"] - time.time()
+        if wait <= 0:
+            return
+        time.sleep(min(wait, 5.0))
+
+
+@contextlib.contextmanager
+def background():
+    """Requests made inside this block (in this thread) use the lower background budget."""
+    old = getattr(_PRIORITY, "level", "live")
+    _PRIORITY.level = "background"
+    try:
+        yield
+    finally:
+        _PRIORITY.level = old
+
+
+def _throttle():
+    """Blocks until one more request fits in every rate-limit window (shared by all clients)."""
+    level = getattr(_PRIORITY, "level", "live")
+    told = False
+    while True:
+        with _RL_LOCK:
+            now = time.time()
+            cut = bisect.bisect_left(_RL_TIMES, now - 1800.0)
+            del _RL_TIMES[:cut]
+            wait = MIN_GAP_S - (now - _RL_TIMES[-1]) if _RL_TIMES else 0.0
+            for win, cap in RATE_LIMITS[level]:
+                i = bisect.bisect_left(_RL_TIMES, now - win)
+                if len(_RL_TIMES) - i >= cap:  # the window is full: wait until its oldest call ages out
+                    wait = max(wait, _RL_TIMES[len(_RL_TIMES) - cap] + win - now)
+            if wait <= 0:
+                _RL_TIMES.append(now)
+                return
+        if wait > 10 and not told:
+            log.info("Upstox rate limit (%s budget): waiting %.0f s", level, wait)
+            told = True
+        time.sleep(min(wait, 5.0))
+
+
+def parallel(fn, items: list, workers: int = 6) -> list:
+    """Runs fn over items in a few threads (each request still passes the shared rate limit).
+    The caller's priority (live/background) is carried into the worker threads."""
+    level = getattr(_PRIORITY, "level", "live")
+
+    def run(x):
+        _PRIORITY.level = level
+        return fn(x)
+    if len(items) <= 1:
+        return [run(x) for x in items]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(run, items))
 
 
 class UpstoxAuthError(RuntimeError):
@@ -221,23 +316,34 @@ def wait_for_login(cfg: dict | None = None, timeout_s: int = 300) -> dict:
 _INSTR: dict = {}
 
 
+def _download_instruments(exchange: str) -> list[dict]:
+    r = requests.get(INSTRUMENTS_URL.format(exchange=exchange), timeout=60)
+    r.raise_for_status()
+    return json.loads(gzip.decompress(r.content))
+
+
 def instrument_map() -> dict[str, str]:
-    """NSE trading symbol -> instrument key (e.g. RELIANCE -> NSE_EQ|INE002A01018). Cached daily."""
+    """Trading symbol -> instrument key. NSE: RELIANCE -> NSE_EQ|INE002A01018;
+    BSE: "BSE:RELIANCE" -> BSE_EQ|INE002A01018; NSE indices: "INDEX:NIFTY 50". Cached daily."""
     today = now_ist().strftime("%Y%m%d")
     if _INSTR.get("day") == today:
         return _INSTR["map"]
-    f = CACHE_DIR / f"upstox_instruments_{today}.json"
+    f = CACHE_DIR / f"upstox_instruments_v2_{today}.json"
     if f.exists():
         m = json.loads(f.read_text())
     else:
-        r = requests.get(INSTRUMENTS_URL, timeout=60)
-        r.raise_for_status()
-        rows = json.loads(gzip.decompress(r.content))
+        rows = _download_instruments("NSE")
         m = {x["trading_symbol"]: x["instrument_key"] for x in rows
              if x.get("segment") == "NSE_EQ" and x.get("instrument_type") == "EQ"}
         for x in rows:
             if x.get("segment") == "NSE_INDEX" and x.get("name"):
                 m[f"INDEX:{x['name'].upper()}"] = x["instrument_key"]
+        try:
+            for x in _download_instruments("BSE"):
+                if x.get("segment") == "BSE_EQ" and x.get("trading_symbol"):
+                    m[f"BSE:{x['trading_symbol']}"] = x["instrument_key"]
+        except Exception as e:  # BSE list unavailable: NSE keeps working
+            log.warning("Upstox BSE instrument list unavailable: %s", e)
         f.write_text(json.dumps(m))
         for old in CACHE_DIR.glob("upstox_instruments_*.json"):
             if old != f:
@@ -251,7 +357,9 @@ def key_for(ticker: str) -> str | None:
         return INDEX_KEYS[ticker]
     if ticker.endswith(".NS"):
         return instrument_map().get(ticker[:-3])
-    return None  # BSE (.BO) and anything else: not supported
+    if ticker.endswith(".BO"):
+        return instrument_map().get(f"BSE:{ticker[:-3]}")
+    return None
 
 
 # ---------------------------------------------------------------- client
@@ -279,17 +387,17 @@ class Upstox:
         self.s.headers.update({"Accept": "application/json"})
         if access_token:
             self.s.headers["Authorization"] = f"Bearer {access_token}"
-        self._last = 0.0
         self._lock = threading.Lock()
         self._hist: dict[tuple, pd.DataFrame] = {}   # (ticker, minutes, day) -> prior-days bars
 
-    def _get(self, path: str, params: dict | None = None, attempts: int = 3) -> dict:
+    def _get(self, path: str, params: dict | None = None, attempts: int | None = None) -> dict:
+        kind = "auth" if "Authorization" in self.s.headers else "public"
+        if attempts is None:  # background downloads can afford to wait out a refusal
+            attempts = 8 if getattr(_PRIORITY, "level", "live") == "background" else 3
+        last = "no answer"
         for attempt in range(attempts):
-            with self._lock:  # gentle client-side rate limit, shared by engine threads
-                gap = MIN_GAP_S - (time.time() - self._last)
-                if gap > 0:
-                    time.sleep(gap)
-                self._last = time.time()
+            _wait_if_blocked(kind)
+            _throttle()
             try:
                 r = self.s.get(f"{API}{path}", params=params, timeout=15)
             except requests.RequestException as e:
@@ -303,13 +411,18 @@ class Upstox:
                     clear_token()
                 raise UpstoxAuthError("Upstox token expired or revoked – log in again.")
             if r.status_code == 429 or r.status_code >= 500:
-                time.sleep(1 + 2 * attempt)
+                last = f"HTTP {r.status_code}: {r.text[:120]}"
+                _note_refusal(kind, r.status_code, r.headers.get("Retry-After"))
                 continue
-            body = r.json()
+            try:
+                body = r.json()
+            except ValueError:
+                body = {"raw": r.text[:200]}
             if r.status_code != 200 or body.get("status") != "success":
                 raise RuntimeError(f"Upstox {path} -> {r.status_code}: {str(body)[:200]}")
+            _note_success(kind)
             return body
-        raise RuntimeError(f"Upstox {path}: gave up after {attempts} attempts")
+        raise RuntimeError(f"Upstox {path}: gave up after {attempts} attempts (last: {last})")
 
     # -- live prices
     def ltp(self, tickers: list[str]) -> dict[str, dict]:
@@ -397,27 +510,33 @@ class Upstox:
         """The last `days` sessions: prior sessions (fetched once per day) + today's bars (fresh)."""
         today = now_ist().date()
         frm = today - timedelta(days=max(int(days * 1.5) + 7, 7))  # calendar days: weekends, holidays
-        out = {}
-        for t in tickers:
+        with self._lock:
+            self._hist = {k: v for k, v in self._hist.items() if k[2] == today}
+
+        def one(t):
             if not key_for(t):
-                continue
+                return t, None
             try:
                 hk = (t, minutes, today, days)
-                if hk not in self._hist:
-                    self._hist = {k: v for k, v in self._hist.items() if k[2] == today}
-                    self._hist[hk] = self.history(t, minutes, frm, today - timedelta(days=1))
-                prior = self._hist[hk]
+                with self._lock:
+                    prior = self._hist.get(hk)
+                if prior is None:
+                    prior = self.history(t, minutes, frm, today - timedelta(days=1))
+                    with self._lock:
+                        self._hist[hk] = prior
                 cur = self.intraday_today(t, minutes)
                 df = pd.concat([prior, cur]) if not prior.empty else cur
                 df = df[~df.index.duplicated(keep="last")].sort_index()
                 sessions = sorted(set(df.index.date))[-days:]
                 df = df[pd.Index(df.index.date).isin(sessions)]
-                out[t] = df.between_time("09:15", "15:29")
+                return t, df.between_time("09:15", "15:29")
             except UpstoxAuthError:
                 raise
             except Exception as e:
                 log.warning("Upstox candles failed for %s: %s", t, e)
-        return out
+                return t, None
+
+        return {t: df for t, df in parallel(one, list(dict.fromkeys(tickers))) if df is not None}
 
 
 _PROVIDER_CACHE: dict = {}

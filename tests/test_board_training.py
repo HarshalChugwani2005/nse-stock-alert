@@ -113,12 +113,15 @@ def test_watchlist_auc_reported_when_trained_on_more_stocks():
 
 
 def test_promotion_compares_on_the_watchlist(monkeypatch):
-    cur = {"metrics": {"eval_method": model.EVAL_METHOD, "auc": 0.516}, "features": ["a"]}
+    cur = {"metrics": {"eval_method": model.EVAL_METHOD, "top_rel_pct": 0.01, "top_rel_pct_watchlist": 0.01},
+           "features": ["a"]}
     monkeypatch.setattr(model, "load", lambda name: cur)
-    # Trained on 200 stocks: overall AUC looks great, but what counts is the watchlist.
-    ok, why = model._should_promote("x", {"auc": 0.60, "auc_watchlist": 0.50, "features": ["a"]})
-    assert not ok and "on your watchlist" in why
-    assert model._should_promote("x", {"auc": 0.50, "auc_watchlist": 0.53, "features": ["a"]})[0]
+    # Trained on 200 stocks: the universe-wide number looks great, but what counts is the watchlist.
+    ok, why = model._should_promote("intraday", {"top_rel_pct": 0.05, "top_rel_pct_watchlist": 0.0,
+                                                 "features": ["a"]})
+    assert not ok and "worse" in why
+    assert model._should_promote("intraday", {"top_rel_pct": 0.0, "top_rel_pct_watchlist": 0.02,
+                                               "features": ["a"]})[0]
 
 
 def test_training_tickers(monkeypatch):
@@ -134,10 +137,14 @@ def test_training_tickers(monkeypatch):
     assert model.training_tickers({"watchlist": ["X.NS"]}) == ["X.NS"]
 
 
-def test_picks_edge_uses_watchlist_auc():
+def test_picks_edge_needs_profit_after_costs():
     from src.picks import model_edge
-    cfg = {"daily_picks": {"min_test_auc": 0.52}}
-    ok, why = model_edge({"auc": 0.56, "auc_watchlist": 0.51}, cfg)
-    assert not ok and "on your watchlist 0.510" in why
-    assert model_edge({"auc": 0.50, "auc_watchlist": 0.53}, cfg)[0]
+    cfg = {"daily_picks": {"min_test_auc": 0.52, "min_edge_net_pct": 0.0}}
+    m = {"auc": 0.60, "picks_net_pct": -0.05, "all_net_pct": -0.10, "picks_win_rate": 0.45, "picks_trades": 900}
+    ok, why = model_edge(m, cfg)                      # high AUC, but the picks lost money after costs
+    assert not ok and "-0.050%" in why
+    ok, why = model_edge({**m, "picks_net_pct": 0.04, "all_net_pct": 0.06}, cfg)
+    assert not ok and "random" in why                 # profitable, but no better than all stocks
+    assert model_edge({**m, "picks_net_pct": 0.08, "all_net_pct": 0.01}, cfg)[0]
+    assert model_edge({"auc": 0.53, "auc_watchlist": 0.53}, cfg)[0]   # older model: AUC rule
     _ = pd  # keep pandas import used for fixtures shared with other tests

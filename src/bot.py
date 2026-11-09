@@ -5,6 +5,7 @@ told their own chat id (handy during setup) and nothing else.
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -23,6 +24,7 @@ LAST_CHAT_FILE = STATE_DIR / "last_seen_chat.json"
 HELP = """<b>Commands</b>
 /status – engine, market and model status
 /picks – latest daily picks, with live P&amp;L during the session
+/swing – monthly momentum swing portfolio: holdings, P&amp;L since entry, forward record
 /movers – market scanner: unusual stocks across the index, breadth, top gainers/losers
 /board – re-post the pinned live board at the bottom of the chat
 /price SYMBOL – live price, day change, RSI, VWAP
@@ -157,7 +159,7 @@ class CommandBot:
             self.reply(chat, handler(args))
         except Exception as e:
             log.exception("Command /%s failed", cmd)
-            self.reply(chat, f"/{cmd} failed: {e}")
+            self.reply(chat, f"/{html.escape(cmd)} failed: {html.escape(str(e))}")
 
     # ------------------------------------------------------------ commands (return reply text)
     def cmd_help(self, args):
@@ -213,6 +215,11 @@ class CommandBot:
                 text += "\n\n" + block
         return text
 
+    def cmd_swing(self, args):
+        from . import swing
+        prices = {t: p["price"] for t, p in (getattr(self.engine, "live_px", None) or {}).items()}
+        return swing.format_status(swing.load_portfolio(), swing.load_record(), prices)
+
     def cmd_movers(self, args):
         from .scanner import format_movers, load_saved
         sc = getattr(self.engine, "scanner", None)
@@ -246,7 +253,7 @@ class CommandBot:
             age = (now_ist() - datetime.fromisoformat(st["updated"])).total_seconds()
             if row and age < 600:
                 chg = f"{row['day_chg_pct']:+.2f}%" if row.get("day_chg_pct") is not None else "n/a"
-                p = f" · P(up 30m) {row['p_up_30m'] * 100:.0f}%" if row.get("p_up_30m") is not None else ""
+                p = f" · P(beats NIFTY 30m) {row['p_up_30m'] * 100:.0f}%" if row.get("p_up_30m") is not None else ""
                 return (f"<b>{_short(t)}</b> ₹{row['price']:,.2f} ({chg})\n"
                         f"RSI(5m) {row['rsi']:.0f} · VWAP ₹{row['vwap']:,.2f}{p}")
         from .data import get_daily
@@ -301,7 +308,7 @@ class CommandBot:
         t = _norm(args[0])
         d = get_daily([t], years=1).get(t)
         if d is None or d.empty:
-            return f"Upstox has no data for {t}. Check the NSE symbol (BSE stocks are not supported)."
+            return f"Upstox has no data for {t}. Check the symbol (NSE: SYMBOL, BSE: SYMBOL.BO)."
 
         def fn(cfg):
             if t in cfg["watchlist"]:
@@ -329,7 +336,7 @@ class CommandBot:
         try:
             price = float(args[2].replace(",", "").lstrip("₹"))
         except ValueError:
-            return f"'{args[2]}' is not a price."
+            return f"'{html.escape(args[2])}' is not a price."
         note = " ".join(args[3:])
 
         def fn(cfg):

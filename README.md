@@ -11,7 +11,9 @@ if Upstox returns nothing for a stock, it is retried, then skipped and logged.
 | Feature | How |
 |---|---|
 | Historical analysis | ~8 years of daily bars + 5-minute bars for every stock in your watchlist, plus the NIFTY 50 index as market context. 5-minute bars are archived locally every day, so the training history keeps growing |
-| Predictions | Two LightGBM models: **daily** (will the next session close above its open?) and **intraday** (will the price be higher 30 minutes from now?), tested walk-forward on data they never saw |
+| Predictions | Two LightGBM models: **daily** (will this stock's pick trade beat the median stock's tomorrow? ranked against the whole NIFTY 200) and **intraday** (will it beat the NIFTY over the next 30 minutes?), tested walk-forward on data they never saw |
+| Swing portfolio | The strategy that held up best in testing: every 20 sessions, after the close, the top 10 NIFTY 200 stocks by 12-1 month momentum, to buy at the next open and hold. Paper-tracked against the whole index (`/swing`, dashboard) |
+| Strategy research | `python app.py research` tests ML models (LightGBM classifier / regressor / ranker, linear) and rule-based strategies (momentum, reversal, low volatility) with 1-, 5- and 20-day holds on the same walk-forward data, after costs |
 | Live scanning | NSE hours 09:15–15:30 IST, holidays handled. A full scan ~3 s after each 5-minute bar closes; once logged in to Upstox, also real-time prices every 5 s |
 | Alerts | Technical (RSI, VWAP, Bollinger; MACD/EMA optional), volume spikes and fast moves, your own price levels, ML predictions. By default only sent when 2+ signals agree, as one message per scan |
 | Market scanner | The whole NIFTY 200 (or 50/100/500) every 30 s (logged in): stocks with unusual volume *and* a real move are announced and join the full live scan. Breadth, gainers, losers in `/movers` and the dashboard |
@@ -53,8 +55,8 @@ public and need no login. Live prices need an Upstox app and a daily login:
 
 | | Logged in to Upstox | Not logged in |
 |---|---|---|
-| Live prices (dashboard, `/price`, pick entries) | every 5 s | last 5-minute bar |
-| Your price-level alerts | within ~5 s of the cross | at each 5-minute bar close |
+| Live prices (dashboard, `/price`, pick entries) | streamed, ~1 s (5 s polling if the stream drops) | last 5-minute bar |
+| Your price-level alerts | within ~1 s of the cross | at each 5-minute bar close |
 | Technical / volume / ML alerts | ~3 s after each 5-minute bar closes | same |
 | Market scanner | every 30 s (live quotes) | every 5 min (day bars, one request per stock) |
 
@@ -72,6 +74,11 @@ Every trading day (Upstox logins expire at 03:30 and can't be refreshed):
 - Or run `python app.py upstox-login`, or use *Log in to Upstox* in Settings.
 
 Until you log in, everything keeps working on 5-minute bars; only the live-price features wait.
+Once logged in, prices arrive over Upstox's WebSocket feed (`data.stream`, on by default); if the
+stream drops, the engine polls every `data.ltp_seconds` until it reconnects.
+
+The app stays under Upstox's request limits (50/s, 500/min, 2000/30 min) by itself. Background work
+such as a training download uses a smaller share, so live scans never wait for it.
 Check the connection any time with `python app.py live-check` or `/status`.
 
 ### Run it automatically (Windows, recommended)
@@ -91,6 +98,7 @@ Send these to your bot (only your own chat id is obeyed):
 |---|---|
 | `/status` | market, data feed health, last scan, stocks added by the scanner, alerts today, mute state, model AUCs |
 | `/picks` | latest daily picks, with live P&L and target/stop status during the session |
+| `/swing` | the monthly momentum swing portfolio: holdings, P&L since entry, next rebalance, forward record |
 | `/movers` (or `/scan`) | market scanner: unusual stocks across the index, breadth, top gainers and losers |
 | `/board` | re-post the pinned live board at the bottom of the chat (after hours: show the final one) |
 | `/price INFY` | price, day change, RSI, VWAP, model P(up) |
@@ -121,6 +129,8 @@ python app.py once            # one scan right now, prints the state
 python app.py scan            # one market-wide scan right now, prints the movers
 python app.py picks           # compute and send buy candidates now (next session after 15:45)
 python app.py track           # score all saved picks from the last ~60 days
+python app.py swing           # today's swing ranking + back-test (preview: saves and sends nothing)
+python app.py research        # compare algorithms and holding periods on the local history (~10 min)
 python app.py brief           # send the pre-market brief now
 python app.py live            # engine only, no dashboard
 python app.py dashboard       # dashboard only
@@ -128,6 +138,7 @@ python app.py test-telegram   # send a test message
 python app.py upstox-login    # log in to Upstox for today's real-time data
 python app.py live-check      # show the data source and live prices right now
 python -m pytest              # run the tests (pip install -r requirements-dev.txt first)
+NSE_LIVE_TESTS=1 python -m pytest -m live   # also check the real Upstox API (no login needed)
 ```
 
 On Mac/Linux, run these with `.venv/bin/python` instead of `python`. On Windows, use `.venv\Scripts\python`.
@@ -136,7 +147,11 @@ On Mac/Linux, run these with `.venv/bin/python` instead of `python`. On Windows,
 
 Everything in the Settings tab is stored in `config.yaml`, which you can also edit by hand:
 
-- `watchlist` – any NSE stock as `SYMBOL.NS` (BSE stocks are not supported).
+- `watchlist` – NSE stocks as `SYMBOL.NS`, BSE stocks as `SYMBOL.BO`.
+- `market_index` – `^NSEI` (NIFTY 50, default), `^NSEBANK` or `^BSESN` (SENSEX).
+- `history.intraday_days` – sessions of 5-minute bars the intraday model trains on (default 250, about
+  a year). The first download takes 30–60 minutes because of Upstox's limits; it runs in the background
+  and later runs fetch only the new days.
 - `signals.*` – thresholds for each alert type, or `enabled: false` to switch one off.
 - `signals.technical.*` – individual crosses (`rsi_cross`, `vwap_cross`, `bollinger_breakout`,
   `macd_cross`, `ema_cross`; MACD and EMA are off by default because they fire very often on short bars)
@@ -163,12 +178,17 @@ Everything in the Settings tab is stored in `config.yaml`, which you can also ed
 - `extra_holidays` – NSE holidays to add by hand (e.g. `["2027-01-26"]`) if the holiday calendar package
   doesn't know the year yet; the bot warns in the log and on Telegram when it looks incomplete.
 
+Saving from the dashboard keeps the comment lines in `config.yaml` (a comment at the end of a value
+line is not kept).
+
 **Secrets:** the Telegram bot token and chat id are stored in `.env` (git-ignored), not in `config.yaml`,
 so `config.yaml` is safe to share. Environment variables `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` override `.env`.
 
 ## How the picks are scored
 
-1. The daily model gives each stock P(the session closes above its open), using only completed daily bars.
+1. The daily model gives each stock P(its pick trade beats the median stock's that session), using only
+   completed daily bars and ranking it against the whole training universe on the same day
+   (percentile ranks of momentum, volume, volatility and trend, plus its return relative to its sector).
 2. Small adjustments from what today shows so far: trading above VWAP (+), daily trend up (+),
    overbought daily RSI (−), gap-up over 2% (−).
 3. Stocks above `min_score` are ranked; the top N are sent with
@@ -230,6 +250,32 @@ Picks made outside market hours are entered at the next open. Results, after `tr
 `data/track_record.csv`, the dashboard's **Track record** tab, `/track`, and the daily summary.
 This is the number that matters: judge the picks on at least a month of it.
 
+## Swing portfolio (monthly momentum)
+
+`python app.py research` compared every approach above on the same walk-forward data, after costs.
+Two findings shaped this feature:
+
+- **Intraday trades lost money with every algorithm.** Buying NIFTY 200 stocks at the open and selling at
+  the close has lost about 0.17% per trade on average over 8 years once costs are paid; better stock
+  selection shrank the loss but never turned it into a profit.
+- **Multi-week holds were the only profitable ones, and the simplest rule was the robust one.** The ML
+  models' best 20-day results depended on which day the monthly rebalance fell; 12-1 month momentum
+  beat the equal-weight index on 8-10 of 10 rebalance calendars, in every calendar year, including
+  2019-2023, which was not used to choose it.
+
+How it runs: on a rebalance day the engine ranks the universe after the close (16:00 IST) by the return
+from 12 months ago to 1 month ago, and sends the top 10 to Telegram: buy at the next open, equal amounts,
+hold until the next rebalance 20 sessions later. Stocks still in the top 10 are kept; about a quarter of
+the portfolio changes each month. Entry prices fill in from the next open, and every finished period is
+recorded in `data/swing_record.csv` against the equal-weight universe. Settings: `swing:` in `config.yaml`
+(strategy, hold_days, top_n, cost_pct = delivery round trip, require_edge).
+
+**Read the back-test with care.** The universe is today's index members, so stocks that dropped out of the
+index are missing (survivorship bias): it flatters both the strategy and the benchmark, momentum most, so
+real returns will be lower. Momentum also falls hard when the market turns: the worst back-tested month
+lost over 40% (March 2020). Tax (short-term capital gains) is not included. Paper-trade it for a few
+months and compare the forward record with the back-test before using real money.
+
 ## How the models are tested and updated
 
 - **Walk-forward:** the most recent 40% of history is split into 4 periods; each is predicted by a model
@@ -242,14 +288,20 @@ This is the number that matters: judge the picks on at least a month of it.
   `training.universe` index (NIFTY 200 by default, ~10× more examples), but the AUC that decides
   promotion, the picks' edge warning and the ML-alert gate is measured **on your watchlist stocks only**.
   Set `training.universe: watchlist` to train on the watchlist alone.
-- **Growing intraday history:** each day's 5-minute bars are archived in `data/history/`, and the
-  intraday model trains on the whole archive.
+- **Stored history:** daily bars live in `data/history/1d/` and 5-minute bars in `data/history/5m/`.
+  Only new days are downloaded; if Upstox re-adjusts a stock's past prices (split, bonus), that stock's
+  history is downloaded again. The intraday model trains on the newest `history.intraday_days` sessions.
+- **Training runs in the background** in the engine, so alerts keep working during the weekly retrain.
+- **Picks need an edge:** `daily_picks.require_model_edge` is on by default, so no picks are sent while
+  the daily model's walk-forward AUC on your watchlist is below `min_test_auc`.
 
 ## Honest limitations
 
 - **Without the daily Upstox login there are no live prices**, only 5-minute bars. Daily history is
-  adjusted for splits and bonuses, not for dividends. Only NSE stocks are supported (no BSE `.BO`).
-- Live prices are polled every 5 s (one request for the whole watchlist), not streamed tick by tick.
+  adjusted for splits and bonuses, not for dividends.
+- If Telegram can't be reached, messages wait in `data/state/telegram_outbox.json` and are sent (marked
+  "Delayed") when it's back. Messages more than 3 hours old are dropped instead.
+- Secrets (bot token, Upstox tokens) are removed from every log line before it is written.
 - **Short-term price direction is close to a coin flip.** Expect walk-forward AUC around 0.50–0.54.
   A model with a small edge can still lose money after brokerage, STT and slippage. ML alerts mute
   themselves if the intraday model's test AUC is below `signals.ml.min_test_auc`.
@@ -263,12 +315,14 @@ This is the number that matters: judge the picks on at least a month of it.
 start.bat, start.sh          one-click launchers (reinstall packages when requirements.txt changes)
 install_autostart.bat        run hidden at logon + weekday mornings (Windows Task Scheduler)
 uninstall_autostart.bat      remove that
-app.py                       CLI: start / setup / train / live / once / picks / track / brief / dashboard
+app.py                       CLI: start / setup / train / live / once / picks / swing / research / track / brief / dashboard
 dashboard.py                 Streamlit dashboard
 config.yaml                  watchlist, thresholds, schedule (no secrets)
 src/config.py                config + .env loading, defaults
 src/data.py                  daily/intraday bars from Upstox, cache (IST timestamps)
-src/upstox.py                Upstox login, live LTP/quotes, public candles
+src/upstox.py                Upstox login, live LTP/quotes, public candles, rate limiter
+src/stream.py                Upstox WebSocket price stream
+src/logsafe.py               removes secrets from log lines
 src/store.py                 local 5-minute bar archive
 src/market.py                NSE hours and holidays
 src/indicators.py            RSI, MACD, EMA, Bollinger, ATR, VWAP
@@ -277,6 +331,8 @@ src/model.py                 training, walk-forward evaluation, promotion rule
 src/signals.py               alert rules + confluence
 src/alerts.py                Telegram delivery, cooldown, alert log
 src/scanner.py               market-wide scanner (index list, baseline, rating, promotion)
+src/research.py              strategy research: algorithms x holding periods, walk-forward, after costs
+src/swing.py                 monthly momentum swing portfolio: ranking, rebalance, record, back-test
 src/picks.py                 daily buy candidates
 src/pickwatch.py             live tracking of today's picks (target/stop messages)
 src/tracking.py              picks paper-trading record

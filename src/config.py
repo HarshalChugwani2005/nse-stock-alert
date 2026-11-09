@@ -6,6 +6,7 @@ so config.yaml can be shared or committed safely.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -69,8 +70,61 @@ def _migrate_secrets(path: Path) -> None:
     write_env_file({k: v for k, v in found.items() if not existing.get(k)})
     for sec, k in SECRET_KEYS:
         (cfg.get(sec) or {}).pop(k, None)
+    _write_yaml(path, cfg)
+
+
+_KEY_LINE = re.compile(r"^( *)([^\s#\-'\"][^:#]*?|'[^']*'|\"[^\"]*\"):(?:\s|$)")
+
+
+def _key_paths(lines: list[str]):
+    """Yields (line index, key path) for every 'key:' line of block-style YAML."""
+    stack: list[tuple[int, str]] = []
+    for i, line in enumerate(lines):
+        m = _KEY_LINE.match(line)
+        if not m:
+            continue
+        ind, key = len(m.group(1)), m.group(2).strip().strip("'\"")
+        while stack and stack[-1][0] >= ind:
+            stack.pop()
+        stack.append((ind, key))
+        yield i, tuple(k for _, k in stack)
+
+
+def _comment_blocks(text: str) -> tuple[dict[tuple, list[str]], list[str]]:
+    """Full-line comments (with their blank lines) found directly above each key, and at the end."""
+    lines = text.splitlines()
+    keyed = dict(_key_paths(lines))
+    blocks, pending = {}, []
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if not st or st.startswith("#"):
+            pending.append(line.rstrip())
+            continue
+        if i in keyed and any(x.strip() for x in pending):
+            blocks[keyed[i]] = pending
+        pending = []
+    tail = pending if any(x.strip() for x in pending) else []
+    return blocks, tail
+
+
+def _write_yaml(path: Path, data: dict) -> None:
+    """Writes config.yaml with PyYAML, then puts every full-line comment back above the key it
+    was above before (comments at the end of a value line are not kept)."""
+    out = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    try:
+        blocks, tail = _comment_blocks(path.read_text(encoding="utf-8")) if path.exists() else ({}, [])
+    except OSError:
+        blocks, tail = {}, []
+    if blocks or tail:
+        lines = out.splitlines()
+        at = dict(_key_paths(lines))
+        merged = []
+        for i, line in enumerate(lines):
+            merged += blocks.get(at.get(i), [])
+            merged.append(line)
+        out = "\n".join(merged + tail) + "\n"
     with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+        f.write(out)
 
 
 # Defaults for settings added after the first release, so older config.yaml files keep working.
@@ -78,7 +132,8 @@ DEFAULTS = {
     "extra_holidays": [],
     "telegram": {"commands": True},
     # All data comes from Upstox: bars need no login; live prices (LTP) need today's login.
-    "data": {"ltp_seconds": 5, "bar_settle_seconds": 3},
+    # stream: real-time prices over Upstox's WebSocket (falls back to polling every ltp_seconds).
+    "data": {"ltp_seconds": 5, "bar_settle_seconds": 3, "stream": True, "stream_tick_seconds": 1},
     "upstox": {"redirect_uri": "http://127.0.0.1:5055/upstox/callback", "login_reminder_at": "08:30"},
     "reports": {"premarket_brief": True, "brief_at": "09:05", "eod_summary": True, "eod_at": "15:35"},
     "tracking": {"cost_pct": 0.1, "live_alerts": True},
@@ -96,7 +151,11 @@ DEFAULTS = {
     # BUY / SELL / AVOID call per stock (dashboard, alerts, /verdict).
     "verdict": {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
                 "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
-    "daily_picks": {"min_test_auc": 0.52, "require_model_edge": False},
+    # Picks need a proven edge: top picks' net return per trade (walk-forward, after costs) >= this %.
+    "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True, "min_edge_net_pct": 0.0},
+    # Monthly momentum swing portfolio (src/swing.py): delivery trades, cost_pct = round trip.
+    "swing": {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
+              "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6},
     "signals": {
         "quiet_after_open_minutes": 15,
         "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},
@@ -144,5 +203,4 @@ def save_config(cfg: dict, path: str | Path | None = None) -> None:
     for sec in {s for s, _ in SECRET_KEYS}:
         if isinstance(cfg.get(sec), dict):
             clean[sec] = {k: v for k, v in cfg[sec].items() if (sec, k) not in SECRET_KEYS}
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(clean, f, sort_keys=False, allow_unicode=True)
+    _write_yaml(path, clean)

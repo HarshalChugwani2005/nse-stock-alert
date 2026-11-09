@@ -32,8 +32,12 @@ def setup_logging():
         RotatingFileHandler(LOG_DIR / "app.log", maxBytes=5_000_000, backupCount=5, encoding="utf-8")]
     if sys.stdout is not None:  # None under pythonw.exe (autostart, no console window)
         handlers.append(logging.StreamHandler(sys.stdout))
+    from src import logsafe
+    logsafe.install(handlers)  # bot tokens / secrets never reach the log file
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handlers)
+    if logsafe.scrub_files(LOG_DIR):
+        logging.getLogger(__name__).info("Removed secrets from old log files.")
     for noisy in ("urllib3",):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -66,7 +70,8 @@ def _strip_html(msg: str) -> str:
 def main():
     ap = argparse.ArgumentParser(description="NSE stock analysis, prediction and alerts")
     ap.add_argument("command", choices=["start", "setup", "train", "live", "picks", "track", "brief", "once",
-                                        "scan", "test-telegram", "dashboard", "upstox-login", "live-check"])
+                                        "scan", "test-telegram", "dashboard", "upstox-login", "live-check",
+                                        "research", "swing"])
     ap.add_argument("--config", default=None)
     ap.add_argument("--no-browser", action="store_true", help="start: don't open the browser (autostart)")
     ap.add_argument("--date", default=None, help="track: only this session (YYYY-MM-DD)")
@@ -109,20 +114,48 @@ def main():
         finally:
             dash.terminate()
 
+    elif args.command == "swing":
+        # Today's swing ranking + back-test; saves and sends nothing (the engine rebalances on schedule).
+        from src.swing import preview
+        print(_strip_html(preview(cfg)))
+
+    elif args.command == "research":
+        # Compares algorithms and holding periods on the local archive; changes no model.
+        from src.research import format_results, run
+        print(format_results(run(cfg)))
+
     elif args.command == "train":
+        from src import upstox
         from src.model import train_all
-        res = train_all(cfg)
+        try:
+            with upstox.background():  # gentle on Upstox's limits (an engine may be running too)
+                res = train_all(cfg)
+        except BaseException as e:  # incl. MemoryError / Ctrl+C: leave the reason in app.log, not just the console
+            logging.getLogger("train").exception("Training failed: %r", e)
+            raise
         for name, m in res.items():
             print(f"\n=== {name} model (walk-forward test on unseen period {m['test_period']}) ===")
             print(f"  {'REPLACED current model' if m.get('promoted') else 'KEPT current model'}: "
                   f"{m.get('promotion_reason', '')}")
+            print(f"  label: {m.get('label', '?')}")
+            if m.get("picks_net_pct") is not None:
+                print(f"  MONEY: top {m['top_n']} picks/day on your watchlist averaged {m['picks_net_pct']:+.3f}% "
+                      f"per trade after costs (win rate {m['picks_win_rate'] * 100:.0f}%, {m['picks_trades']} trades)"
+                      f" vs {m['all_net_pct']:+.3f}% for all watchlist stocks")
+                print("  per test period: " + ", ".join(f"{v:+.3f}%" for v in m.get("picks_net_pct_by_fold", [])))
+            if m.get("top_rel_pct") is not None:
+                wl = (f" | watchlist {m['top_rel_pct_watchlist']:+.4f}%"
+                      if m.get("top_rel_pct_watchlist") is not None else "")
+                print(f"  MONEY: its top-20% stocks beat the NIFTY by {m['top_rel_pct']:+.4f}% per 30 min{wl}"
+                      f" (all stocks {m['all_rel_pct']:+.4f}%)")
+                print("  per test period: " + ", ".join(f"{v:+.4f}%" for v in m.get("top_rel_pct_by_fold", [])))
             if m.get("folds"):
                 print("  per-fold AUC: " + ", ".join(f"{f['auc']:.3f}" for f in m["folds"]))
             print(f"  accuracy {m['accuracy']:.3f}  vs always-guess-majority {m['baseline_accuracy']:.3f}")
             print(f"  AUC {m['auc']:.3f}  (0.50 = no skill)")
             if m.get("auc_watchlist") is not None:
                 print(f"  AUC on your watchlist stocks {m['auc_watchlist']:.3f}  (trained on {m['universe_size']} "
-                      f"stocks; this is the number used for promotion, picks and ML alerts)")
+                      f"stocks; used for the ML-alert gate)")
             print(f"  'up' rate: top-20% predictions {m['up_rate_top20pct']:.3f} | all {m['up_rate_all']:.3f}"
                   f" | bottom-20% {m['up_rate_bottom20pct']:.3f}")
             print(f"  avg return: top-20% {m['avg_ret_top20pct_pct']:+.3f}% | all {m['avg_ret_all_pct']:+.3f}%"

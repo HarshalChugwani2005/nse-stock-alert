@@ -1,3 +1,7 @@
+# NSE Stock Alert settings. The dashboard's Settings tab edits this file and keeps these comments.
+# Secrets (Telegram token, Upstox keys) live in .env, never here.
+
+# Stocks to scan fully: SYMBOL.NS (NSE) or SYMBOL.BO (BSE).
 watchlist:
 - RELIANCE.NS
 - TCS.NS
@@ -19,31 +23,50 @@ watchlist:
 - NTPC.NS
 - POWERGRID.NS
 - ASIANPAINT.NS
+
+# Market context for features and the brief: ^NSEI (NIFTY 50), ^NSEBANK or ^BSESN (SENSEX).
 market_index: ^NSEI
+
+# Training history: daily bars (years) and intraday sessions (~250 = one year; first download is slow,
+# then only new days are fetched).
 history:
   daily_years: 8
   intraday_interval: 5m
-  intraday_days: 59
+  intraday_days: 250
+
+# Polling when Upstox is unreachable, and how long the same alert stays quiet.
 live:
   poll_seconds: 60
   alert_cooldown_minutes: 30
 telegram:
   enabled: true
   commands: true
+
+# Live prices: stream over Upstox's WebSocket (stream: true), else poll every ltp_seconds.
 data:
   ltp_seconds: 5
   bar_settle_seconds: 3
+  stream: true
+  stream_tick_seconds: 1
+
+# The redirect URL must match your Upstox app exactly. A login reminder is sent at login_reminder_at.
 upstox:
   redirect_uri: http://127.0.0.1:5055/upstox/callback
   login_reminder_at: 08:30
+
+# Pre-market brief and end-of-day summary times (IST). Quote times like '15:35'.
 reports:
   premarket_brief: true
   brief_at: 09:05
   eod_summary: true
   eod_at: '15:35'
+
+# Paper-trading record of the daily picks: round-trip cost in %.
 tracking:
   cost_pct: 0.1
   live_alerts: true
+
+# Market-wide scanner: unusual volume + a real move promotes a stock into the full scan.
 scanner:
   enabled: true
   universe: nifty200
@@ -56,19 +79,29 @@ scanner:
   hold_minutes: 45
   skip_first_minutes: 5
   alert: true
+
+# Models also learn from this index's stocks (nifty50/100/200/500, or watchlist).
 training:
   universe: nifty200
+
+# Pinned Telegram message edited in place during the session.
 board:
   enabled: true
   every_seconds: 60
   pin: true
+
+# Stale-feed alarm: when live data stops, freezes or scans fail during market hours.
 health:
   enabled: true
   stale_seconds: 60
   frozen_minutes: 3
   bars_grace_minutes: 5
   scan_fail_minutes: 5
+
+# NSE holidays missing from the built-in calendar, as YYYY-MM-DD.
 extra_holidays: []
+
+# Alert types and their thresholds. confluence: only alert when min_signals agree.
 signals:
   quiet_after_open_minutes: 15
   confluence:
@@ -98,6 +131,8 @@ signals:
   price_levels:
     enabled: true
     levels: []
+
+# BUY / SELL / AVOID call per stock (rule-based, not investment advice).
 verdict:
   enabled: true
   min_score: 3
@@ -107,13 +142,16 @@ verdict:
   no_new_trades_after: '14:45'
   min_vol_ratio: 0.3
   alert: true
+
+# Morning buy candidates. require_model_edge: send none unless the daily model's test AUC
+# reaches min_test_auc (today's models are close to a coin flip).
 daily_picks:
   enabled: true
   send_at: 09:35
   top_n: 5
   min_score: 0.55
   min_test_auc: 0.52
-  require_model_edge: false
+  require_model_edge: true
   stop_atr_mult: 1.0
   target_atr_mult: 1.5
   intraday_atr_factor: 0.6

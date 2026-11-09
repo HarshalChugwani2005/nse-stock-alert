@@ -10,6 +10,7 @@ Daily schedule (IST, trading days):
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import threading
@@ -23,7 +24,7 @@ from . import model as mdl
 from . import signals as sg
 from . import upstox
 from . import verdict as vd
-from .alerts import AlertManager, alerts_today, send_telegram
+from .alerts import AlertManager, alerts_today, flush_outbox, send_telegram
 from .config import STATE_DIR
 from .data import (LAST_SOURCE, drop_incomplete_bar, get_daily, get_intraday, interval_minutes, resample_bars,
                    source_note)
@@ -31,7 +32,7 @@ from .board import LiveBoard, format_board
 from .features import intraday_features
 from .health import FeedMonitor
 from .market import (CLOSE, OPEN, holiday_calendar_ok, is_market_open, is_trading_day, market_status,
-                     next_open, now_ist)
+                     next_open, now_ist, session_finished_today)
 from .picks import compute_picks, format_saved
 from .pickwatch import PickWatch, format_event
 from .scanner import Scanner
@@ -92,6 +93,8 @@ class LiveEngine:
         self._state = self._load_state()
         self.bot = None
         self._upstox_srv = None
+        self.stream = None          # src.stream.PriceStream while logged in during the session
+        self._stream_token = None
         self.scanner = Scanner(cfg)
         self.pickwatch = PickWatch(cfg)
         self.health = FeedMonitor(cfg)
@@ -109,6 +112,46 @@ class LiveEngine:
         except Exception as e:
             log.warning("Upstox provider error: %s", e)
             return None
+
+    def ensure_stream(self, client):
+        """Starts (or restarts after a new login) the WebSocket price stream; None if unavailable."""
+        if not (self.cfg.get("data") or {}).get("stream", True):
+            return None
+        tok = (upstox.load_token() or {}).get("access_token")
+        if not tok:
+            self.stop_stream()
+            return None
+        if self.stream is not None and self._stream_token == tok and not self.stream.auth_failed:
+            self.stream.set_tickers(self.scan_list() + [self.idx])  # newly promoted stocks
+            return self.stream
+        self.stop_stream()
+        from . import stream as st
+        if not st.available():
+            return None
+        if self._stream_token == tok:  # this login was already rejected by the stream
+            return None
+        self._stream_token = tok
+        try:
+            self.stream = st.PriceStream(tok, upstox.key_for)
+            self.stream.start(self.scan_list() + [self.idx])
+        except Exception as e:
+            log.warning("Price stream could not start: %s", e)
+            self.stream = None
+        return self.stream
+
+    def stop_stream(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream = None
+
+    def _live_prices(self, client, tickers: list[str]) -> dict[str, dict]:
+        """Streamed prices when the stream is healthy; anything it lacks comes from one REST call."""
+        s = getattr(self, "stream", None)
+        px = s.prices(tickers) if s is not None and s.healthy() else {}
+        missing = [t for t in tickers if t not in px]
+        if missing:
+            px.update(client.ltp(missing))
+        return px
 
     def data_note(self) -> str:
         return source_note()
@@ -170,7 +213,7 @@ class LiveEngine:
 
     # ------------------------------------------------------------ one scan
     def _scan_ticker(self, t: str, raw, sc: dict, base_min: int, tf: str, tf_min: int, window_min: int,
-                     today: str, levels_in_scan: bool = True):
+                     today: str, levels_in_scan: bool = True, mkt=None):
         """Returns (state row, raw signals for the dashboard, signals eligible to send).
         With live LTP, price levels are checked every few seconds in fast_tick() instead."""
         last_px = float(raw["Close"].iloc[-1])  # includes the forming bar (for price levels)
@@ -180,7 +223,7 @@ class LiveEngine:
         done = drop_incomplete_bar(raw, base_min)
         if len(done) < 30:
             return None, [], []
-        f = intraday_features(done)
+        f = intraday_features(done, mkt)
         if tf_min == base_min:
             ft = f
         else:
@@ -258,7 +301,8 @@ class LiveEngine:
 
         tickers = self.scan_list()
         promoted = set(tickers) - set(self.wl)
-        intra = get_intraday(tickers, base, days=5)
+        intra = get_intraday(tickers + [self.idx], base, days=5)  # index: market-relative features
+        mkt_bars = intra.get(self.idx)
         self._check_bars(intra, now, base_min)
         # Logged in: levels are handled every few seconds by fast_tick(), not here.
         levels_in_scan = self.live_client() is None
@@ -269,7 +313,7 @@ class LiveEngine:
                 log.warning("No intraday data for %s", t)
                 continue
             row, fresh, send = self._scan_ticker(t, raw, sc, base_min, tf, tf_min, window_min, today,
-                                                 levels_in_scan=levels_in_scan)
+                                                 levels_in_scan=levels_in_scan, mkt=mkt_bars)
             if row is None:
                 continue
             if t in promoted:
@@ -277,8 +321,16 @@ class LiveEngine:
             state[t] = row
             all_raw += fresh
             to_send += send
-        # Direct "BUY now" / "SELL now" alerts when a stock's verdict changes.
+        # Direct "BUY now" / "SELL now" alerts when a stock's verdict changes. Today's last verdicts
+        # are kept on disk so a restart doesn't re-announce every stock's current call.
+        if not self.last_verdict:
+            saved = self.get_state("last_verdict") or {}
+            if saved.get("day") == today:
+                self.last_verdict.update(saved.get("verdicts", {}))
+        before = dict(self.last_verdict)
         to_send += vd.changes(state, self.last_verdict, self.cfg.get("verdict"))
+        if self.last_verdict != before:
+            self.set_state("last_verdict", {"day": today, "verdicts": dict(self.last_verdict)})
 
         quiet = float(sc.get("quiet_after_open_minutes", 0) or 0)
         if quiet and _minutes_since_open(now) < quiet:
@@ -350,7 +402,7 @@ class LiveEngine:
         live prices for the dashboard. Returns the number of alerts sent."""
         now = now_ist()
         try:
-            px = client.ltp(self.scan_list() + [self.idx])
+            px = self._live_prices(client, self.scan_list() + [self.idx])
         except upstox.UpstoxAuthError as e:
             log.warning("%s", e)
             self.live_px = {}
@@ -358,7 +410,7 @@ class LiveEngine:
             return 0
         except Exception as e:
             log.warning("LTP request failed: %s", e)
-            self.health.fail("ltp", f"last error: {str(e)[:150]}", now)
+            self.health.fail("ltp", f"last error: {html.escape(str(e)[:150])}", now)
             return 0
         if not px:
             self.health.fail("ltp", "Upstox answered with no prices", now)
@@ -467,16 +519,72 @@ class LiveEngine:
             log.exception("End-of-day job failed: %s", e)
         return True
 
+    def maybe_swing(self, now: datetime) -> bool:
+        """After the close: record finished swing periods and rebalance the portfolio when due.
+        Retries every 15 minutes if the day's final bars aren't in yet."""
+        from . import swing
+        try:
+            s = swing.settings(self.cfg)
+        except ValueError as e:
+            log.error("%s", e)
+            return False
+        if not s["enabled"] or not session_finished_today(now) or now.time() < parse_hhmm(s["send_at"], "16:00"):
+            return False
+        if self._done_today("swing_on", now.date()):
+            return False
+        retry = getattr(self, "_swing_retry_at", None)
+        if retry is not None and now < retry:
+            return False
+        try:
+            daily, mkt = swing.load_universe_daily(self.cfg)
+            closed = swing.update(self.cfg, daily, now.date())
+            msg = swing.format_closed(closed) if closed else ""
+            if swing.due(self.cfg, now):
+                panel = swing.build(self.cfg, daily, mkt)
+                bt = swing.cached_backtest(self.cfg, panel)
+                ok, why = swing.edge(bt, self.cfg)
+                if ok or not s["require_edge"]:
+                    port = swing.rebalance(self.cfg, panel, now, bt)
+                    msg = swing.format_rebalance(port, bt, closed)
+                    self.set_state("swing_block_notice", None)
+                    log.info("Swing portfolio rebalanced: %s", [x["ticker"] for x in port["holdings"]])
+                elif self.get_state("swing_block_notice") != why:  # tell once, not every day
+                    held = swing.load_portfolio()
+                    msg = "\n".join(x for x in (msg, (
+                        f"⚠️ <b>Swing strategy paused</b>: the back-test no longer shows an edge ({html.escape(why)})."
+                        + (" Not rebalancing; consider selling the current holdings (/swing)." if held else ""))) if x)
+                    self.set_state("swing_block_notice", why)
+            if msg:
+                send_telegram(self.cfg, msg)
+            self._mark_done("swing_on", now.date())
+            self._swing_retry_at = None
+            return True
+        except Exception as e:
+            log.exception("Swing portfolio job failed (retrying in 15 min): %s", e)
+            self._swing_retry_at = now + timedelta(minutes=15)
+            return False
+
     def ensure_models(self, max_age_days: int = 7):
         """Trains on first run, and retrains when the last training run is over a week old."""
         from .model import train_all
         age = mdl.last_train_age_days()
         if age is not None and age < max_age_days and self.imodel is not None:
             return
-        log.info("Training models on real history (%s)…", "first run" if age is None else f"{age:.0f} days old")
-        send_telegram(self.cfg, "🧠 Training models on the latest market history…")
+        t = getattr(self, "_train_thread", None)
+        if t is not None and t.is_alive():
+            return
+        log.info("Training models on real history (%s), in the background…",
+                 "first run" if age is None else f"{age:.0f} days old")
+        send_telegram(self.cfg, "🧠 Training models on the latest market history (in the background; "
+                                "alerts keep running)…")
+        self._train_thread = threading.Thread(target=self._train, args=(train_all,), name="training",
+                                              daemon=True)
+        self._train_thread.start()
+
+    def _train(self, train_all):
         try:
-            res = train_all(self.cfg)
+            with upstox.background():  # leave Upstox rate headroom for the live scans
+                res = train_all(self.cfg)
             self.imodel = mdl.load("intraday")
             self.imodel_auc = mdl.edge_auc(self.imodel["metrics"])
             lines = ["🧠 Training finished (walk-forward test, 0.50 = chance)."]
@@ -518,7 +626,8 @@ class LiveEngine:
         targets = [next_open(now)]
         day = now.replace(second=0, microsecond=0)
         for t in (parse_hhmm(rc.get("brief_at"), "09:05"), parse_hhmm(rc.get("eod_at"), "15:35"),
-                  parse_hhmm((self.cfg.get("upstox") or {}).get("login_reminder_at"), "08:30")):
+                  parse_hhmm((self.cfg.get("upstox") or {}).get("login_reminder_at"), "08:30"),
+                  parse_hhmm((self.cfg.get("swing") or {}).get("send_at"), "16:00")):
             cand = day.replace(hour=t.hour, minute=t.minute)
             if cand <= now:
                 cand += timedelta(days=1)
@@ -632,6 +741,9 @@ class LiveEngine:
                 self.health.fail("auth", self.upstox_login_text(), now)
             self.health.ok("ltp", now)
             self.health.ok("frozen", now)
+            self.stop_stream()
+        else:
+            self.ensure_stream(client)
         if self._next_scan_at is None or now >= self._next_scan_at:
             self.refresh_daily()
             self.maybe_scan_market(now, client)  # may promote stocks into this scan
@@ -645,7 +757,9 @@ class LiveEngine:
             self.maybe_scan_market(now_ist(), client)
         self.health.check(now_ist())
         self.maybe_update_board(now_ist())
-        step = float(d.get("ltp_seconds", 5)) if client is not None else 30.0
+        streaming = self.stream is not None and self.stream.healthy()
+        step = (float(d.get("stream_tick_seconds", 1)) if streaming
+                else float(d.get("ltp_seconds", 5)) if client is not None else 30.0)
         until_scan = (self._next_scan_at - now_ist()).total_seconds()
         time.sleep(max(0.5, min(step, until_scan)))
 
@@ -676,6 +790,7 @@ class LiveEngine:
         while True:
             try:
                 self.reload_config_if_changed()
+                flush_outbox(self.cfg)  # alerts that failed while the network was down
                 now = now_ist()
                 HEARTBEAT_FILE.write_text(now.isoformat(timespec="seconds"))
                 if in_session(now):
@@ -683,6 +798,7 @@ class LiveEngine:
                     self._session_loop()
                     continue
                 self.health.reset(now)
+                self.stop_stream()
                 if is_trading_day(now) and now.time() > CLOSE and self.pickwatch.open_tickers():
                     self.pickwatch.end_session(now)
                 self.maybe_close_board(now)
@@ -691,6 +807,7 @@ class LiveEngine:
                 self.maybe_premarket_brief(now)
                 if self.maybe_end_of_day(now):
                     self.ensure_models()
+                self.maybe_swing(now)
                 wait = self._seconds_to_next_event(now_ist())
                 if time.time() - last_idle_log > 1800:  # heartbeat for the dashboard, not log spam
                     nxt = next_open()
@@ -705,9 +822,10 @@ class LiveEngine:
                 log.exception("Tick failed (will retry): %s", e)
                 now = now_ist()
                 if in_session(now):
-                    self.health.fail("scan", f"last error: {str(e)[:150]}", now)
+                    self.health.fail("scan", f"last error: {html.escape(str(e)[:150])}", now)
                     self.health.check(now)
                 time.sleep(self.cfg["live"]["poll_seconds"])
+        self.stop_stream()
         if self.bot:
             self.bot.stop()
         if self._upstox_srv:

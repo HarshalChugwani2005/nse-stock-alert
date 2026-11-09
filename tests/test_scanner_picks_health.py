@@ -177,6 +177,21 @@ def test_regenerated_picks_rebuild_without_repeating_alerts(sandbox):
     assert pw.on_prices({"TCS.NS": 103.5}, now + timedelta(minutes=7)) == []   # already announced today
 
 
+
+def test_entered_evening_picks_survive_empty_live_picks(sandbox, bars):
+    """09:35 live picks (here: none, model edge blocked) must not drop picks already entered at the open."""
+    _write_picks(sandbox["dir"], "2026-11-05", "next_session", [PICK], "2026-11-04T19:00:00+05:30")
+    pw = pickwatch.PickWatch({})
+    pw.sync(dt("2026-11-05 09:31"))
+    assert [e["type"] for e in pw.on_bars({"TCS.NS": bars("2026-11-05", [101.0, 101.2])},
+                                          dt("2026-11-05 09:31"))] == ["entered"]
+    _write_picks(sandbox["dir"], "2026-11-05", "live", [], "2026-11-05T09:35:00+05:30")
+    assert pw.sync(dt("2026-11-05 09:36"))
+    assert pw.open_tickers() == ["TCS.NS"] and pw.picks()[0]["entry"] == 101.0
+    ev = pw.on_prices({"TCS.NS": 104.2}, dt("2026-11-05 10:00"))
+    assert [e["type"] for e in ev] == ["target"]
+
+
 # ---------------------------------------------------------------- stale-feed alarm
 def test_feed_monitor_alarm_once_and_recovery(sandbox):
     sent = []

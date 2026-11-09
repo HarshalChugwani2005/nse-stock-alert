@@ -105,7 +105,8 @@ if _age < 10:
     st.success(f"Alert engine running · Telegram {'connected' if _tg_ok else 'off / not set up (see Settings)'}"
                + (f" · alerts muted until {_mute:%a %H:%M}" if _mute is not None else ""), icon="✅")
 else:
-    st.error("Alert engine is not running. Start it with start.bat (Windows) or ./start.sh (Mac/Linux).",
+    st.error("Alert engine is not running. Start it with start.bat (Windows) or ./start.sh (Mac/Linux); "
+             "on a server:  sudo systemctl start nse-engine  (logs: journalctl -u nse-engine).",
              icon="⚠️")
 
 from src import upstox as _up  # noqa: E402
@@ -280,7 +281,7 @@ def live_table():
     tbl = pd.DataFrame(rows).sort_values("Day %", ascending=False)
     if "Verdict" in tbl and not tbl["Verdict"].str.contains("BUY|SELL|AVOID").any():
         st.info("No Buy / Sell / Avoid verdicts yet: the alert engine is running older code. "
-                "Close the start.bat window and start it again.")
+                "Restart it (start.bat on the PC, or  bash deploy/update.sh --restart  on a server).")
     elif "Verdict" in tbl:
         counts = tbl["Verdict"].str.split().str[-1].value_counts()
         c1, c2, c3 = st.columns(3)

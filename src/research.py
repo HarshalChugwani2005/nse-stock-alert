@@ -243,6 +243,8 @@ def format_results(res: dict) -> str:
              f"{res['costs_pct_round_trip']['delivery']}% delivery round trip.",
              "Ranked on periods 1-3 by net % per year after costs. P4 = the latest period, never used to rank.",
              "bench = every stock, equal weight, no costs. t = t-statistic of the excess over bench (>2 = convincing).",
+             "Caveat: the universe is today's index members (survivorship bias), which flatters the past, "
+             "momentum most. Treat a strategy as proven only if P4 holds up and t > 2.",
              "",
              f"{'strategy':<25}{'hold':>5} | {'net/yr':>7}{'bench':>7}{'t':>6} | {'P4 net':>7}{'bench':>7}"
              f" | net/yr per period"]

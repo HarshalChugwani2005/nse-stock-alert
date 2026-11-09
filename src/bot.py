@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .config import STATE_DIR, load_config, save_config
-from .market import IST, market_status, next_open, now_ist
+from .market import market_status, next_open, now_ist
 
 log = logging.getLogger(__name__)
 LAST_CHAT_FILE = STATE_DIR / "last_seen_chat.json"

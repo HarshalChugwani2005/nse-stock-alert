@@ -31,7 +31,7 @@ from .data import (LAST_SOURCE, drop_incomplete_bar, get_daily, get_intraday, in
 from .board import LiveBoard, format_board
 from .features import intraday_features
 from .health import FeedMonitor
-from .market import (CLOSE, OPEN, holiday_calendar_ok, is_market_open, is_trading_day, market_status,
+from .market import (CLOSE, OPEN, holiday_calendar_ok, is_trading_day, market_status,
                      next_open, now_ist, session_finished_today)
 from .picks import compute_picks, format_saved
 from .pickwatch import PickWatch, format_event
@@ -542,11 +542,11 @@ class LiveEngine:
         if self._done_today("summary_sent_on", now.date()):
             return False
         self._mark_done("summary_sent_on", now.date())
-        from . import tracking
-        from .reports import eod_summary
-        from .store import save_intraday
         interval = self.cfg["history"]["intraday_interval"]
-        try:
+        try:  # imports too: a broken module must not stop the archive or the rest of the loop
+            from . import tracking
+            from .reports import eod_summary
+            from .store import save_intraday
             self.refresh_daily()
             intra = get_intraday(self.wl + [self.idx], interval, days=5)
             save_intraday(intra, interval)

@@ -511,7 +511,8 @@ def format_session(data: dict | None, now: datetime) -> str:
 
 
 # ---------------------------------------------------------------- back-test on the archive
-def verdict_frame(f: pd.DataFrame, trend_up: pd.Series | None, vcfg: dict | None = None) -> pd.DataFrame:
+def verdict_frame(f: pd.DataFrame, trend_up: pd.Series | None, vcfg: dict | None = None,
+                  market_up: pd.Series | None = None) -> pd.DataFrame:
     """Vectorised src.verdict.decide() for every bar of an intraday_features() frame, without the
     model vote. trend_up: daily EMA20>EMA50 per row (bool/NaN), from completed daily bars only.
     Returns action (BUY/SELL/AVOID), score, stop and target per row."""
@@ -525,11 +526,18 @@ def verdict_frame(f: pd.DataFrame, trend_up: pd.Series | None, vcfg: dict | None
     score = (v(px > f["vwap"], f["vwap"].notna())
              + v(f["ema9"] > f["ema21"], f["ema9"].notna() & f["ema21"].notna())
              + v(f["macd_hist"] > 0, f["macd_hist"].notna() & (f["macd_hist"] != 0)))
-    if trend_up is not None:
-        tu = trend_up.reindex(f.index)
+    tu = trend_up.reindex(f.index) if trend_up is not None else None
+    if tu is not None:
         score = score + np.where(tu.isna(), 0, np.where(tu.fillna(False).astype(bool), 1, -1))
     need = int(c["min_score"])
     act = np.where(score >= need, "BUY", np.where(score <= -need, "SELL", "AVOID")).astype(object)
+    if c.get("require_trend_align", True) and tu is not None:
+        act[(act == "BUY") & (tu == False).fillna(False).to_numpy()] = "AVOID"   # noqa: E712
+        act[(act == "SELL") & (tu == True).fillna(False).to_numpy()] = "AVOID"   # noqa: E712
+    if c.get("require_market_align", True) and market_up is not None:
+        mu = market_up.reindex(f.index)
+        act[(act == "BUY") & (mu == False).fillna(False).to_numpy()] = "AVOID"   # noqa: E712
+        act[(act == "SELL") & (mu == True).fillna(False).to_numpy()] = "AVOID"   # noqa: E712
     rsi, vr = f["rsi"], f["vol_ratio"]
     act[(act == "BUY") & (rsi >= 75).values] = "AVOID"
     act[(act == "SELL") & (rsi <= 25).values] = "AVOID"
@@ -658,16 +666,22 @@ def backtest(cfg: dict, tickers: list[str] | None = None, sessions: int | None =
     s = settings(cfg)
     cost = cost_pct(cfg)
     tickers = tickers or list(cfg["watchlist"])
+    idx = cfg.get("market_index", "^NSEI")
     interval = cfg["history"]["intraday_interval"]
     sessions = int(sessions or cfg["history"]["intraday_days"])
-    intra = get_intraday_history(tickers, interval, sessions)
+    intra = get_intraday_history(tickers + [idx], interval, sessions)
+    mkt_df = intra.pop(idx, None)
+    mkt_up = None
+    if mkt_df is not None and len(mkt_df) >= 30:
+        mf = intraday_features(mkt_df)
+        mkt_up = (mf["Close"] > mf["vwap"]).where(mf["vwap"].notna())
     daily = get_daily(tickers, years=2)
     candidates = []
     for t, df in intra.items():
         if df is None or len(df) < 200:
             continue
         f = intraday_features(df)
-        vf = verdict_frame(f, _daily_trend_by_bar(daily.get(t), f.index), cfg.get("verdict"))
+        vf = verdict_frame(f, _daily_trend_by_bar(daily.get(t), f.index), cfg.get("verdict"), market_up=mkt_up)
         candidates += simulate(f, vf, s, cost, t)
     trades, skipped = apply_portfolio_rules(candidates, s)
     if not trades:

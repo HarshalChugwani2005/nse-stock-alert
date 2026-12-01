@@ -77,3 +77,16 @@ def test_changes_alert_only_on_new_buy_or_sell():
     assert flip[0]["direction"] == "down" and "exit longs" in flip[0]["message"]
     assert flip[0]["key"] == "A|verdict|SELL|"
     assert vd.changes({"A": _row("BUY")}, {}, {"alert": False}) == []               # switched off
+
+
+def test_trend_and_market_alignment_vetoes():
+    # ML model votes +2, pushing score to +3 even in a daily downtrend -> vetoed when require_trend_align=True
+    v = vd.decide(BULL, p_up=0.75, ml_ok=True, daily_trend_up=False)
+    assert v["action"] == "AVOID" and "daily downtrend" in v["reasons"][0]
+    # Allowed if require_trend_align is turned off
+    v_off = vd.decide(BULL, p_up=0.75, ml_ok=True, daily_trend_up=False, cfg={"require_trend_align": False})
+    assert v_off["action"] == "BUY"
+    # Market (NIFTY) below VWAP vetoes BUY, above VWAP vetoes SELL
+    assert vd.decide(BULL, daily_trend_up=True, market_up=False)["action"] == "AVOID"
+    assert vd.decide(BEAR, daily_trend_up=False, market_up=True)["action"] == "AVOID"
+    assert vd.decide(BULL, daily_trend_up=True, market_up=True)["action"] == "BUY"

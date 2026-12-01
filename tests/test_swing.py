@@ -123,3 +123,12 @@ def test_engine_rebalances_once_after_the_close(env, sandbox, monkeypatch):
     assert "Swing portfolio" in sandbox["sent"][-1] and swing.load_portfolio() is not None
     n = len(sandbox["sent"])
     assert eng.maybe_swing(now) is False and len(sandbox["sent"]) == n  # once per day
+
+
+def test_market_regime_200dma():
+    idx = pd.date_range("2025-01-01", periods=220, freq="B")
+    up_df = pd.DataFrame({"Close": np.linspace(100, 200, 220)}, index=idx)
+    down_df = pd.DataFrame({"Close": np.linspace(200, 100, 220)}, index=idx)
+    assert swing.market_regime(up_df)[0] is True
+    assert swing.market_regime(down_df)[0] is False
+    assert swing.market_regime(up_df.iloc[:50]) == (None, "")

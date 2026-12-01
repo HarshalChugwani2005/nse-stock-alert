@@ -218,7 +218,7 @@ class LiveEngine:
 
     # ------------------------------------------------------------ one scan
     def _scan_ticker(self, t: str, raw, sc: dict, base_min: int, tf: str, tf_min: int, window_min: int,
-                     today: str, levels_in_scan: bool = True, mkt=None):
+                     today: str, levels_in_scan: bool = True, mkt=None, market_up: bool | None = None):
         """Returns (state row, raw signals for the dashboard, signals eligible to send).
         With live LTP, price levels are checked every few seconds in fast_tick() instead."""
         last_px = float(raw["Close"].iloc[-1])  # includes the forming bar (for price levels)
@@ -282,8 +282,8 @@ class LiveEngine:
             bar = {**n.to_dict(), "Close": last_px}
             ml_ok = self.imodel_auc is not None and self.imodel_auc >= sc["ml"].get("min_test_auc", 0.52)
             row["verdict"] = vd.decide(bar, p_up=prob, ml_ok=ml_ok, daily_trend_up=self._daily_trend(t),
-                                       mins_since_open=_minutes_since_open(now_ist()), cfg=vcfg,
-                                       ml_cfg=sc["ml"])
+                                       market_up=market_up, mins_since_open=_minutes_since_open(now_ist()),
+                                       cfg=vcfg, ml_cfg=sc["ml"])
             for s in to_send:
                 s["verdict"] = row["verdict"]
         return row, fresh, to_send
@@ -308,6 +308,14 @@ class LiveEngine:
         promoted = set(tickers) - set(self.wl)
         intra = get_intraday(tickers + [self.idx], base, days=5)  # index: market-relative features
         mkt_bars = intra.get(self.idx)
+        mkt_up = None
+        if mkt_bars is not None and not mkt_bars.empty:
+            mkt_done = drop_incomplete_bar(mkt_bars, base_min)
+            if len(mkt_done) >= 30:
+                mf = intraday_features(mkt_done)
+                vw = float(mf["vwap"].iloc[-1])
+                if not np.isnan(vw):
+                    mkt_up = bool(float(mf["Close"].iloc[-1]) > vw)
         self._check_bars(intra, now, base_min)
         # Logged in: levels are handled every few seconds by fast_tick(), not here.
         levels_in_scan = self.live_client() is None
@@ -318,7 +326,7 @@ class LiveEngine:
                 log.warning("No intraday data for %s", t)
                 continue
             row, fresh, send = self._scan_ticker(t, raw, sc, base_min, tf, tf_min, window_min, today,
-                                                 levels_in_scan=levels_in_scan, mkt=mkt_bars)
+                                                 levels_in_scan=levels_in_scan, mkt=mkt_bars, market_up=mkt_up)
             if row is None:
                 continue
             if t in promoted:

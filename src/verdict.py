@@ -16,7 +16,7 @@ import math
 
 DEFAULTS = {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
             "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5,
-            "alert": True}
+            "require_trend_align": True, "require_market_align": True, "alert": True}
 
 ICON = {"BUY": "🟢", "SELL": "🔴", "AVOID": "⚪"}
 
@@ -30,7 +30,8 @@ def _num(v) -> float | None:
 
 
 def decide(bar: dict, *, p_up: float | None = None, ml_ok: bool = False, daily_trend_up: bool | None = None,
-           mins_since_open: float | None = None, cfg: dict | None = None, ml_cfg: dict | None = None) -> dict:
+           market_up: bool | None = None, mins_since_open: float | None = None,
+           cfg: dict | None = None, ml_cfg: dict | None = None) -> dict:
     """bar: latest intraday feature row (Close, vwap, ema9, ema21, macd_hist, rsi, vol_ratio, atr).
     Returns {"action", "score", "reasons", "stop", "target"}."""
     c = {**DEFAULTS, **(cfg or {})}
@@ -63,6 +64,16 @@ def decide(bar: dict, *, p_up: float | None = None, ml_ok: bool = False, daily_t
         reasons.insert(0, "signals mixed")
 
     # Vetoes: a direction the indicators favour can still be a bad entry.
+    if c.get("require_trend_align", True) and daily_trend_up is not None:
+        if action == "BUY" and not daily_trend_up:
+            action, reasons = "AVOID", ["against daily downtrend"] + reasons
+        elif action == "SELL" and daily_trend_up:
+            action, reasons = "AVOID", ["against daily uptrend"] + reasons
+    if c.get("require_market_align", True) and market_up is not None:
+        if action == "BUY" and not market_up:
+            action, reasons = "AVOID", ["market (NIFTY) is below VWAP"] + reasons
+        elif action == "SELL" and market_up:
+            action, reasons = "AVOID", ["market (NIFTY) is above VWAP"] + reasons
     if action == "BUY" and rsi is not None and rsi >= 75:
         action, reasons = "AVOID", [f"overbought (RSI {rsi:.0f}), don't chase"] + reasons
     elif action == "SELL" and rsi is not None and rsi <= 25:

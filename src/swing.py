@@ -341,6 +341,20 @@ def load_record() -> pd.DataFrame:
         return pd.DataFrame(columns=RECORD_FIELDS)
 
 
+def market_regime(mkt: pd.DataFrame | None) -> tuple[bool | None, str]:
+    """(above_200dma, summary) for the market index (completed daily bars)."""
+    if mkt is None or len(mkt) < 200 or "Close" not in mkt.columns:
+        return None, ""
+    cl = pd.to_numeric(mkt["Close"], errors="coerce").dropna()
+    if len(cl) < 200:
+        return None, ""
+    px = float(cl.iloc[-1])
+    sma200 = float(cl.rolling(200).mean().iloc[-1])
+    if px >= sma200:
+        return True, f"NIFTY above 200-DMA ({px:,.0f} vs {sma200:,.0f}): trend supportive"
+    return False, f"NIFTY below 200-DMA ({px:,.0f} vs {sma200:,.0f}): caution - consider half size or cash"
+
+
 def preview(cfg: dict, now: datetime | None = None) -> str:
     """Today's ranking and the back-test, without saving or sending anything
     (the engine owns the rebalance schedule)."""
@@ -348,10 +362,13 @@ def preview(cfg: dict, now: datetime | None = None) -> str:
     now = now or now_ist()
     s = settings(cfg)
     daily, mkt = load_universe_daily(cfg)
+    idx_name = cfg.get("market_index", "^NSEI")
+    mkt_done = completed({idx_name: mkt}, now).get(idx_name) if mkt is not None else None
     panel = build(cfg, completed(daily, now), mkt)
     bt = cached_backtest(cfg, panel)
     day = latest(cfg, panel).head(int(s["top_n"]))
     ok, why = edge(bt, cfg)
+    reg_ok, reg_msg = market_regime(mkt_done)
     sectors = mdl.sector_map(cfg)
     lines = [f"📈 <b>Swing preview — {html.escape(s['strategy'])}</b>: top {s['top_n']} at the close of "
              f"{panel.index.max():%a %d %b %Y} (preview only: the engine rebalances on its schedule)"]
@@ -363,6 +380,8 @@ def preview(cfg: dict, now: datetime | None = None) -> str:
     if port:
         lines.append(f"Current portfolio: held since {_d(port['entry_session'])}, next rebalance after the close "
                      f"of {_d(port['next_signal'])}.")
+    if reg_msg:
+        lines.append(("🟢 " if reg_ok else "⚠️ ") + html.escape(reg_msg))
     lines.append(("✅ Back-test edge: " if ok else "⚠️ No proven edge: ") + html.escape(why))
     lines.append(format_backtest(bt))
     return "\n".join(lines)

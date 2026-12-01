@@ -151,7 +151,8 @@ DEFAULTS = {
                "scan_fail_minutes": 5},
     # BUY / SELL / AVOID call per stock (dashboard, alerts, /verdict).
     "verdict": {"enabled": True, "min_score": 3, "stop_atr_mult": 1.5, "target_atr_mult": 2.5,
-                "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5, "alert": True},
+                "no_new_trades_after": "14:45", "min_vol_ratio": 0.3, "min_stop_pct": 0.5,
+                "require_trend_align": True, "require_market_align": True, "alert": True},
     # Intraday trade signals (src/trader.py): entries, exits and a paper-trade forward record.
     # Limits: max_same_side open in one direction; no new entries after -max_daily_loss_pct summed or
     # max_stops_per_day stops. model_veto_prob: a contrary model reading this strong blocks an entry (0 = off).

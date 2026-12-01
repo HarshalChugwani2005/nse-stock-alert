@@ -172,3 +172,13 @@ def test_universe_mode_turnover_filters_by_adv(env):
     assert len(day) <= 12 and set(day["ticker"]).issubset(set(names[:12]))
     bt = swing.backtest(cfg_to, panel)
     assert bt["calendars"] == 5
+
+
+def test_tax_rate_reduces_after_tax_cagr(env):
+    cfg, daily = env
+    panel = swing.build(cfg, _upto(daily, DAYS[-30]), None)
+    bt0 = swing.backtest({**cfg, "swing": {**cfg["swing"], "tax_rate": 0.0}}, panel)
+    bt20 = swing.backtest({**cfg, "swing": {**cfg["swing"], "tax_rate": 0.20}}, panel)
+    assert bt0["all"]["after_tax_pct_per_year"] == bt0["all"]["net_pct_per_year"]
+    assert bt20["all"]["after_tax_pct_per_year"] <= bt20["all"]["net_pct_per_year"]
+    assert bt20["all"]["gross_pct_per_year"] >= bt20["all"]["net_pct_per_year"]

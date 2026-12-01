@@ -43,7 +43,8 @@ RECORD_FIELDS = ["entry_session", "exit_session", "strategy", "stocks", "turnove
 DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
             "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
             "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw",
-            "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126}
+            "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126,
+            "tax_rate": 0.20}
 BACKTEST_MAX_AGE_DAYS = 7
 
 
@@ -177,7 +178,8 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
     dates = np.sort(panel.index.unique())
     split = pd.Timestamp(dates[int(len(dates) * 0.6)])
     runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]),
-                                buffer_n=buf if buf > n else None, exposure=exp_map, universe_top_n=utop)
+                                buffer_n=buf if buf > n else None, exposure=exp_map,
+                                universe_top_n=utop, tax_rate=float(s["tax_rate"]))
             for off in range(0, h, max(1, h // 10))]
     runs = [r for r in runs if not r.empty]
     if not runs:
@@ -185,13 +187,16 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
     per_year = 250 / h
 
     def span(sel) -> dict:
-        nets, benches, dds, worst, count, first, last = [], [], [], [], 0, None, None
+        grosses, nets, after_taxes, benches, dds, worst, count, first, last = [], [], [], [], [], [], 0, None, None
         for pf in runs:
             x = pf[sel(pf)]
             if x.empty:
                 continue
             # compounded (CAGR), not mean x periods: honest when monthly returns swing a lot
+            grosses.append((1 + x["gross"]).prod() ** (per_year / len(x)) - 1)
             nets.append((1 + x["net"]).prod() ** (per_year / len(x)) - 1)
+            at_col = x["after_tax_net"] if "after_tax_net" in x.columns else x["net"]
+            after_taxes.append((1 + at_col).prod() ** (per_year / len(x)) - 1)
             benches.append((1 + x["bench"]).prod() ** (per_year / len(x)) - 1)
             eq = (1 + x["net"]).cumprod()
             dds.append(float((eq / eq.cummax() - 1).min()))
@@ -203,7 +208,9 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
             return {}
         nets, benches = np.array(nets), np.array(benches)
         return {"from": f"{first:%Y-%m-%d}", "to": f"{last:%Y-%m-%d}", "periods": int(count),
+                "gross_pct_per_year": round(float(np.mean(grosses) * 100), 1),
                 "net_pct_per_year": round(float(nets.mean() * 100), 1),
+                "after_tax_pct_per_year": round(float(np.mean(after_taxes) * 100), 1),
                 "bench_pct_per_year": round(float(benches.mean() * 100), 1),
                 "calendars_beating_bench": round(float((nets > benches).mean()), 2),
                 "max_drawdown_pct": round(float(np.median(dds) * 100), 1),

@@ -134,13 +134,15 @@ ML_MODELS = ("LightGBM classifier", "LightGBM regressor", "LightGBM ranker", "Li
 
 def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = None,
                buffer_n: int | None = None, exposure: dict | None = None,
-               universe_top_n: int | None = None) -> pd.DataFrame:
+               universe_top_n: int | None = None, tax_rate: float = 0.0) -> pd.DataFrame:
     """scored: test rows with 'score', fwd return, 'fold'. One row per rebalance period."""
     fwd = _fwd_col(h)
     if cost_pct is None:
         cost_pct = INTRADAY_COST_PCT if h == 1 else DELIVERY_COST_PCT
     cost = cost_pct / 100
     out, prev = [], []
+    basis: dict[str, float] = {}
+    val: dict[str, float] = {}
     by_day = {d: g for d, g in scored.groupby(level=0, sort=True)}
     days = sorted(by_day)
     for d in days[::h]:
@@ -166,11 +168,27 @@ def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = No
         else:
             top = day.nlargest(n, "score")
             names = top["ticker"].astype(str).tolist()
-        turnover = 1.0 if h == 1 else len(set(names) - set(prev)) / n
+        sold = [t for t in prev if t not in names]
+        bought = [t for t in names if t not in prev]
+        turnover = 1.0 if h == 1 else len(bought) / n
         exp = float(exposure.get(d, 1.0)) if exposure is not None else 1.0
         gross = float(top[fwd].mean()) * exp
+        net = gross - cost * turnover * exp
+        # Realised STCG tax on positions exited at this rebalance (using accumulated value vs basis).
+        realised = sum(val.get(t, 1.0) - basis.get(t, 1.0) for t in sold) / n
+        tax = max(0.0, realised) * float(tax_rate) * exp if tax_rate else 0.0
+        for t in sold:
+            basis.pop(t, None)
+            val.pop(t, None)
+        for t in bought:
+            basis[t] = 1.0
+            val[t] = 1.0
+        ret_map = dict(zip(top["ticker"].astype(str), top[fwd].astype(float)))
+        for t in names:
+            val[t] = val.get(t, 1.0) * (1.0 + ret_map.get(t, 0.0) * exp)
         out.append({"date": d, "fold": int(day["fold"].iloc[0]), "gross": gross,
-                    "net": gross - cost * turnover * exp, "bench": float(day[fwd].mean()), "turnover": turnover})
+                    "net": net, "after_tax_net": net - tax, "bench": float(day[fwd].mean()),
+                    "turnover": turnover})
         prev = names
     return pd.DataFrame(out)
 

@@ -173,7 +173,8 @@ DEFAULTS = {
     "daily_picks": {"min_test_auc": 0.52, "require_model_edge": True, "min_edge_net_pct": 0.0},
     # Monthly momentum swing portfolio (src/swing.py): delivery trades, cost_pct = round trip.
     "swing": {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
-              "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6},
+              "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
+              "buffer_n": None, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"},
     "signals": {
         "quiet_after_open_minutes": 15,
         "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},

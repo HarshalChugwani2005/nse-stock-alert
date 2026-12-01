@@ -41,7 +41,8 @@ RECORD_FILE = DATA_DIR / "swing_record.csv"
 RECORD_FIELDS = ["entry_session", "exit_session", "strategy", "stocks", "turnover", "gross_pct", "net_pct",
                  "bench_pct", "best", "worst"]
 DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
-            "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6}
+            "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
+            "buffer_n": None, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}
 BACKTEST_MAX_AGE_DAYS = 7
 
 
@@ -49,7 +50,42 @@ def settings(cfg: dict) -> dict:
     s = {**DEFAULTS, **(cfg.get("swing") or {})}
     if s["strategy"] not in research.RULES:
         raise ValueError(f"Unknown swing strategy '{s['strategy']}'. Use one of: {', '.join(research.RULES)}")
+    if s["buffer_n"] is None:
+        s["buffer_n"] = int(s["top_n"])
+    if s["score"] not in ("raw", "vol_scaled"):
+        raise ValueError(f"Unknown swing.score '{s['score']}'. Use 'raw' or 'vol_scaled'.")
     return s
+
+
+def select_holdings(ranked: list[str], prev: list[str], top_n: int = 10, buffer_n: int = 20) -> list[str]:
+    """Keep a holding while it stays within buffer_n; fill the rest from the top."""
+    top_n = int(top_n)
+    buffer_n = max(int(buffer_n), top_n)
+    rank_pos = {t: i for i, t in enumerate(ranked)}
+    top_buf = set(ranked[:buffer_n])
+    keep = [t for t in prev if t in top_buf]
+    keep = sorted(keep, key=lambda t: rank_pos[t])[:top_n]
+    for t in ranked:
+        if len(keep) >= top_n:
+            break
+        if t not in keep:
+            keep.append(t)
+    return keep
+
+
+def regime_exposure(index_close: pd.Series, ma: int = 200, below_ma_exposure: float = 0.5) -> float:
+    """1.0 when the index is above its moving average, otherwise reduced."""
+    cl = pd.to_numeric(index_close, errors="coerce").dropna()
+    if len(cl) < ma:
+        return 1.0
+    return 1.0 if float(cl.iloc[-1]) > float(cl.rolling(ma).mean().iloc[-1]) else float(below_ma_exposure)
+
+
+def vol_scaled_score(close: pd.DataFrame, skip: int = 21, lookback: int = 252, vol_window: int = 63) -> pd.DataFrame:
+    """12-1m momentum divided by annualized realized volatility."""
+    mom = close.shift(skip) / close.shift(lookback) - 1
+    vol = close.pct_change().rolling(vol_window).std() * (252 ** 0.5)
+    return mom / vol.replace(0, np.nan)
 
 
 def _short(t: str) -> str:
@@ -97,27 +133,43 @@ def build(cfg: dict, daily: dict, mkt: pd.DataFrame | None) -> pd.DataFrame:
     return research.build_panel(daily, mkt, mdl.sector_map(cfg), horizons=(h,))
 
 
+def _score_panel(panel: pd.DataFrame, s: dict) -> pd.Series:
+    sc = research.RULES[s["strategy"]](panel)
+    if s.get("score") == "vol_scaled" and "vol_60" in panel.columns:
+        sc = sc / panel["vol_60"].replace(0, np.nan)
+    return sc
+
+
 def latest(cfg: dict, panel: pd.DataFrame) -> pd.DataFrame:
     """Today's ranking: the newest day's rows, best score first."""
     s = settings(cfg)
     day = panel[panel.index == panel.index.max()].copy()
-    day["score"] = research.RULES[s["strategy"]](day).to_numpy()
+    day["score"] = _score_panel(day, s).to_numpy()
     return day.dropna(subset=["score"]).sort_values("score", ascending=False)
 
 
 # ---------------------------------------------------------------- back-test
-def backtest(cfg: dict, panel: pd.DataFrame) -> dict:
+def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) -> dict:
     """The rule over the whole history, once for every possible rebalance day (so no lucky
     calendar), split at the date research.py's test span starts: the part before it was not
     used to choose this strategy."""
     s = settings(cfg)
     h, n = int(s["hold_days"]), int(s["top_n"])
+    buf = int(s["buffer_n"])
     fwd = f"fwd_{h}"
-    scored = panel[["ticker", fwd]].assign(score=research.RULES[s["strategy"]](panel).to_numpy(), fold=0)
+    scored = panel[["ticker", fwd]].assign(score=_score_panel(panel, s).to_numpy(), fold=0)
     scored = scored[scored["score"].notna()]
+    exp_map = None
+    if s.get("regime_filter") and mkt is not None and len(mkt) >= 200:
+        cl = pd.to_numeric(mkt["Close"], errors="coerce")
+        ma = cl.rolling(200).mean()
+        below = float(s["below_ma_exposure"])
+        exp_s = pd.Series(np.where(ma.isna() | (cl > ma), 1.0, below), index=mkt.index)
+        exp_map = exp_s.to_dict()
     dates = np.sort(panel.index.unique())
     split = pd.Timestamp(dates[int(len(dates) * 0.6)])
-    runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]))
+    runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]),
+                                buffer_n=buf if buf > n else None, exposure=exp_map)
             for off in range(0, h, max(1, h // 10))]
     runs = [r for r in runs if not r.empty]
     if not runs:
@@ -157,6 +209,8 @@ def backtest(cfg: dict, panel: pd.DataFrame) -> dict:
             by_year[str(y)] = {k: st[k] for k in ("net_pct_per_year", "bench_pct_per_year")}
     return {"computed_at": datetime.now().isoformat(timespec="seconds"), "strategy": s["strategy"],
             "hold_days": h, "top_n": n, "cost_pct": float(s["cost_pct"]),
+            "buffer_n": int(s["buffer_n"]), "regime_filter": bool(s["regime_filter"]),
+            "below_ma_exposure": float(s["below_ma_exposure"]), "score": s["score"],
             "universe_size": int(panel["ticker"].nunique()), "calendars": len(runs),
             "split": f"{split:%Y-%m-%d}",
             "turnover": round(float(np.mean([r["turnover"].iloc[1:].mean() for r in runs if len(r) > 1])), 2),
@@ -164,19 +218,23 @@ def backtest(cfg: dict, panel: pd.DataFrame) -> dict:
             "all": span(lambda pf: pf["date"] == pf["date"]), "by_year": by_year}
 
 
-def cached_backtest(cfg: dict, panel: pd.DataFrame) -> dict:
+def cached_backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) -> dict:
     """Recomputed weekly, or when the strategy settings change."""
     s = settings(cfg)
+    bt = read_json(BACKTEST_FILE)
     try:
-        bt = json.loads(BACKTEST_FILE.read_text())
         age = (datetime.now() - datetime.fromisoformat(bt["computed_at"])).days
-        same = (bt["strategy"], bt["hold_days"], bt["top_n"], bt["cost_pct"]) == \
-            (s["strategy"], int(s["hold_days"]), int(s["top_n"]), float(s["cost_pct"]))
+        same = (bt["strategy"], bt["hold_days"], bt["top_n"], bt["cost_pct"],
+                bt.get("buffer_n", bt["top_n"]), bt.get("regime_filter", False),
+                bt.get("below_ma_exposure", 0.5), bt.get("score", "raw")) == \
+            (s["strategy"], int(s["hold_days"]), int(s["top_n"]), float(s["cost_pct"]),
+             int(s["buffer_n"]), bool(s["regime_filter"]),
+             float(s["below_ma_exposure"]), s["score"])
         if same and age < BACKTEST_MAX_AGE_DAYS:
             return bt
     except Exception:
         pass
-    bt = backtest(cfg, panel)
+    bt = backtest(cfg, panel, mkt=mkt)
     atomic_write_json(BACKTEST_FILE, bt)
     return bt
 
@@ -222,24 +280,31 @@ def due(cfg: dict, now: datetime) -> bool:
     return now.date() >= date.fromisoformat(port["next_signal"])
 
 
-def rebalance(cfg: dict, panel: pd.DataFrame, now: datetime, bt: dict) -> dict:
+def rebalance(cfg: dict, panel: pd.DataFrame, now: datetime, bt: dict, mkt: pd.DataFrame | None = None) -> dict:
     """New portfolio from today's close. The previous one closes at the next open."""
     from . import model as mdl
     s = settings(cfg)
-    h, n = int(s["hold_days"]), int(s["top_n"])
+    h, n, buf = int(s["hold_days"]), int(s["top_n"]), int(s["buffer_n"])
     today = now.date()
     day = latest(cfg, panel)
     if day.empty or day.index.max().date() != today:
         raise RuntimeError("Today's final daily bars aren't in yet; the swing portfolio waits.")
     edge_ok, edge_why = edge(bt, cfg)
-    top = day.head(n)
     prev = load_portfolio()
     prev_names = [x["ticker"] for x in prev["holdings"]] if prev else []
-    names = top["ticker"].astype(str).tolist()
+    if buf > n and prev_names:
+        ranked = day["ticker"].astype(str).tolist()
+        names = select_holdings(ranked, prev_names, top_n=n, buffer_n=buf)
+        top = day.set_index("ticker").loc[names].reset_index()
+    else:
+        top = day.head(n)
+        names = top["ticker"].astype(str).tolist()
+    exp = regime_exposure(mkt["Close"], below_ma_exposure=float(s["below_ma_exposure"])) if (
+        s.get("regime_filter") and mkt is not None and "Close" in mkt.columns) else 1.0
     entry = session_after(today, 1)
     sectors = mdl.sector_map(cfg)
     port = {"generated_at": now.isoformat(timespec="seconds"), "strategy": s["strategy"], "hold_days": h,
-            "top_n": n, "cost_pct": float(s["cost_pct"]), "signal_session": today.isoformat(),
+            "top_n": n, "cost_pct": float(s["cost_pct"]), "exposure": exp, "signal_session": today.isoformat(),
             "entry_session": entry.isoformat(), "exit_session": session_after(entry, h).isoformat(),
             "next_signal": session_after(today, h).isoformat(),
             "holdings": [{"ticker": str(r["ticker"]), "score": round(float(r["score"]), 4),
@@ -363,7 +428,7 @@ def preview(cfg: dict, now: datetime | None = None) -> str:
     idx_name = cfg.get("market_index", "^NSEI")
     mkt_done = completed({idx_name: mkt}, now).get(idx_name) if mkt is not None else None
     panel = build(cfg, completed(daily, now), mkt)
-    bt = cached_backtest(cfg, panel)
+    bt = cached_backtest(cfg, panel, mkt=mkt_done)
     day = latest(cfg, panel).head(int(s["top_n"]))
     ok, why = edge(bt, cfg)
     reg_ok, reg_msg = market_regime(mkt_done)

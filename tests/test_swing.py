@@ -132,3 +132,29 @@ def test_market_regime_200dma():
     assert swing.market_regime(up_df)[0] is True
     assert swing.market_regime(down_df)[0] is False
     assert swing.market_regime(up_df.iloc[:50]) == (None, "")
+
+
+def test_select_holdings_buffer_and_regime_and_vol_scaled(env):
+    ranked = ["A", "B", "C", "D", "E", "F"]
+    # Hard cut without buffer picks A, B
+    assert swing.select_holdings(ranked, ["D", "F"], top_n=2, buffer_n=2) == ["A", "B"]
+    # With buffer_n=4, D is in top 4 so kept; F is outside so replaced by A
+    assert swing.select_holdings(ranked, ["D", "F"], top_n=2, buffer_n=4) == ["D", "A"]
+
+    idx = pd.date_range("2025-01-01", periods=220, freq="B")
+    assert swing.regime_exposure(pd.Series(np.linspace(100, 200, 220), index=idx)) == 1.0
+    assert swing.regime_exposure(pd.Series(np.linspace(200, 100, 220), index=idx), below_ma_exposure=0.5) == 0.5
+    assert swing.regime_exposure(pd.Series(np.linspace(200, 100, 50), index=idx[:50])) == 1.0
+
+    close = pd.DataFrame({"A": np.linspace(100, 150, 270)}, index=pd.date_range("2025-01-01", periods=270, freq="B"))
+    vs = swing.vol_scaled_score(close)
+    assert vs["A"].notna().iloc[-1]
+
+    # Regression check: explicit defaults reproduce identical backtest numbers
+    cfg, daily = env
+    panel = swing.build(cfg, _upto(daily, DAYS[-30]), None)
+    bt_implicit = swing.backtest(cfg, panel)
+    cfg_exp = {**cfg, "swing": {**cfg["swing"], "buffer_n": cfg["swing"]["top_n"],
+                                "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}}
+    bt_explicit = swing.backtest(cfg_exp, panel)
+    assert bt_implicit["all"] == bt_explicit["all"] and bt_implicit["turnover"] == bt_explicit["turnover"]

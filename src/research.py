@@ -131,13 +131,14 @@ def _fit_predict(kind: str, tr: pd.DataFrame, te: pd.DataFrame, fwd: str) -> np.
 ML_MODELS = ("LightGBM classifier", "LightGBM regressor", "LightGBM ranker", "Linear (ridge on ranks)")
 
 
-def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = None) -> pd.DataFrame:
+def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = None,
+               buffer_n: int | None = None, exposure: dict | None = None) -> pd.DataFrame:
     """scored: test rows with 'score', fwd return, 'fold'. One row per rebalance period."""
     fwd = _fwd_col(h)
     if cost_pct is None:
         cost_pct = INTRADAY_COST_PCT if h == 1 else DELIVERY_COST_PCT
     cost = cost_pct / 100
-    out, prev = [], set()
+    out, prev = [], []
     by_day = {d: g for d, g in scored.groupby(level=0, sort=True)}
     days = sorted(by_day)
     for d in days[::h]:
@@ -145,12 +146,27 @@ def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = No
         day = day[day[fwd].notna() & day["score"].notna()]
         if len(day) < 4 * n:
             continue
-        top = day.nlargest(n, "score")
-        names = set(top["ticker"])
-        turnover = 1.0 if h == 1 else len(names - prev) / n
-        gross = float(top[fwd].mean())
+        if buffer_n is not None and buffer_n > n:
+            day_sorted = day.sort_values("score", ascending=False)
+            ranked = day_sorted["ticker"].astype(str).tolist()
+            rank_pos = {t: i for i, t in enumerate(ranked)}
+            top_buf = set(ranked[:buffer_n])
+            keep = sorted([t for t in prev if t in top_buf], key=lambda t: rank_pos[t])[:n]
+            for t in ranked:
+                if len(keep) >= n:
+                    break
+                if t not in keep:
+                    keep.append(t)
+            top = day_sorted[day_sorted["ticker"].astype(str).isin(keep)]
+            names = list(keep)
+        else:
+            top = day.nlargest(n, "score")
+            names = top["ticker"].astype(str).tolist()
+        turnover = 1.0 if h == 1 else len(set(names) - set(prev)) / n
+        exp = float(exposure.get(d, 1.0)) if exposure is not None else 1.0
+        gross = float(top[fwd].mean()) * exp
         out.append({"date": d, "fold": int(day["fold"].iloc[0]), "gross": gross,
-                    "net": gross - cost * turnover, "bench": float(day[fwd].mean()), "turnover": turnover})
+                    "net": gross - cost * turnover * exp, "bench": float(day[fwd].mean()), "turnover": turnover})
         prev = names
     return pd.DataFrame(out)
 

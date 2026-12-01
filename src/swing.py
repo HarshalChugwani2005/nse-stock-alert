@@ -31,6 +31,7 @@ import pandas as pd
 
 from . import research
 from .config import DATA_DIR, STATE_DIR
+from .fsutil import atomic_write_json, read_json
 from .market import IST, is_trading_day, now_ist, session_finished_today
 
 log = logging.getLogger(__name__)
@@ -176,7 +177,7 @@ def cached_backtest(cfg: dict, panel: pd.DataFrame) -> dict:
     except Exception:
         pass
     bt = backtest(cfg, panel)
-    BACKTEST_FILE.write_text(json.dumps(bt, indent=2))
+    atomic_write_json(BACKTEST_FILE, bt)
     return bt
 
 
@@ -198,17 +199,14 @@ def edge(bt: dict, cfg: dict) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- portfolio state
 def load_portfolio() -> dict | None:
-    try:
-        return json.loads(PORTFOLIO_FILE.read_text())
-    except Exception:
-        return None
+    return read_json(PORTFOLIO_FILE)
 
 
 def _save(port: dict | None):
     if port is None:
         PORTFOLIO_FILE.unlink(missing_ok=True)
     else:
-        PORTFOLIO_FILE.write_text(json.dumps(port, indent=2, default=str))
+        atomic_write_json(PORTFOLIO_FILE, port)
 
 
 def due(cfg: dict, now: datetime) -> bool:

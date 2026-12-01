@@ -48,6 +48,7 @@ import numpy as np
 import pandas as pd
 
 from .config import DATA_DIR, STATE_DIR
+from .fsutil import atomic_write_csv, atomic_write_json, read_json
 from .market import IST
 
 log = logging.getLogger(__name__)
@@ -218,7 +219,7 @@ def append_record(rows: list[dict]) -> None:
     out = pd.concat([old, new], ignore_index=True) if not old.empty else new
     # Re-running (e.g. a restart replaying the same closes) must not double-count a trade.
     out = out.drop_duplicates(["ticker", "entry_time", "side"], keep="last")
-    out.sort_values(["session", "entry_time"]).to_csv(RECORD_FILE, index=False)
+    atomic_write_csv(out.sort_values(["session", "entry_time"]), RECORD_FILE, index=False)
 
 
 def stats(df: pd.DataFrame | None = None, last_sessions: int | None = None) -> dict:
@@ -269,10 +270,7 @@ def mode_label(cfg: dict) -> tuple[str, str]:
 class Trader:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        try:
-            self.data = json.loads(LIVE_FILE.read_text())
-        except Exception:
-            self.data = None
+        self.data = read_json(LIVE_FILE)
         self._mode_cache: tuple[str, tuple[str, str]] | None = None
 
     @property
@@ -299,7 +297,7 @@ class Trader:
             return
         self.data["updated"] = now.isoformat(timespec="seconds")
         try:
-            LIVE_FILE.write_text(json.dumps(self.data, indent=1, default=str))
+            atomic_write_json(LIVE_FILE, self.data, indent=1)
         except OSError as e:
             log.error("Could not save %s: %s", LIVE_FILE.name, e)
 
@@ -717,14 +715,11 @@ def save_backtest(res: dict, cfg: dict, tickers: int, now: datetime | None = Non
     run = {"at": (now or datetime.now(IST)).isoformat(timespec="seconds"), "tickers": int(tickers),
            "rules": {k: s.get(k) for k in RULE_KEYS}, "verdict": dict(cfg.get("verdict") or {}),
            "costs": cost_breakdown(cfg), "result": res}
-    try:
-        runs = json.loads(BACKTEST_FILE.read_text()).get("runs", [])
-    except Exception:
-        runs = []
+    runs = (read_json(BACKTEST_FILE) or {}).get("runs", [])
     prev = runs[-1] if runs else None
     runs = (runs + [run])[-BACKTEST_KEEP:]
     try:
-        BACKTEST_FILE.write_text(json.dumps({"runs": runs}, indent=1, default=str))
+        atomic_write_json(BACKTEST_FILE, {"runs": runs}, indent=1)
     except OSError as e:
         log.error("Could not save %s: %s", BACKTEST_FILE.name, e)
     return prev

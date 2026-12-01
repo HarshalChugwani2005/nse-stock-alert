@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .config import STATE_DIR, load_config, save_config
+from .fsutil import atomic_write_json, read_json
 from .market import market_status, next_open, now_ist
 from .version import describe
 
@@ -139,7 +140,7 @@ class CommandBot:
         if not chat or not text:
             return
         try:
-            LAST_CHAT_FILE.write_text(json.dumps({"chat_id": str(chat), "at": time.time()}))
+            atomic_write_json(LAST_CHAT_FILE, {"chat_id": str(chat), "at": time.time()}, indent=None, default=None)
         except OSError:
             pass
         if msg.get("date", 0) < self.started - 120:
@@ -172,9 +173,8 @@ class CommandBot:
         from . import model as mdl
         from .alerts import alerts_today
         latest = STATE_DIR / "latest.json"
-        last_scan = "never"
-        if latest.exists():
-            last_scan = json.loads(latest.read_text()).get("updated", "?")[11:19]
+        st_latest = read_json(latest)
+        last_scan = st_latest.get("updated", "?")[11:19] if isinstance(st_latest, dict) else "never"
         from . import upstox
         mute = self.engine.muted_until()
         us = upstox.status(self.cfg)
@@ -211,19 +211,17 @@ class CommandBot:
         tr = getattr(self.engine, "trader", None)
         data = tr.data if tr is not None else None
         if data is None:
-            try:
-                data = json.loads(trader.LIVE_FILE.read_text())
-            except Exception:
-                data = None
+            data = read_json(trader.LIVE_FILE)
         return trader.format_status(data, self.cfg, now_ist())
 
     def cmd_picks(self, args):
         from .picks import format_saved
         f = STATE_DIR / "picks_latest.json"
-        if not f.exists():
+        pj = read_json(f)
+        if not pj:
             return "No picks generated yet."
         from .pickwatch import format_live, load_saved
-        text = format_saved(json.loads(f.read_text()), self.cfg)
+        text = format_saved(pj, self.cfg)
         live = load_saved()
         if live and live.get("session") == str(now_ist().date()):
             block = format_live(live, float(self.cfg["tracking"]["cost_pct"]))
@@ -263,8 +261,8 @@ class CommandBot:
             return "Usage: /price RELIANCE"
         t = _norm(args[0])
         latest = STATE_DIR / "latest.json"
-        if latest.exists():
-            st = json.loads(latest.read_text())
+        st = read_json(latest)
+        if isinstance(st, dict) and st.get("updated"):
             row = st.get("stocks", {}).get(t)
             age = (now_ist() - datetime.fromisoformat(st["updated"])).total_seconds()
             if row and age < 600:
@@ -283,9 +281,9 @@ class CommandBot:
     def cmd_verdict(self, args):
         from .verdict import one_line
         latest = STATE_DIR / "latest.json"
-        if not latest.exists():
+        st = read_json(latest)
+        if not isinstance(st, dict) or not st.get("updated"):
             return "No live scan yet. Verdicts are available during market hours."
-        st = json.loads(latest.read_text())
         age = (now_ist() - datetime.fromisoformat(st["updated"])).total_seconds() / 60
         stocks = {t: r for t, r in st.get("stocks", {}).items() if r.get("verdict")}
         if args:

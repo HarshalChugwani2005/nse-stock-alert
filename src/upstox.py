@@ -170,9 +170,10 @@ def token_expiry(obtained: datetime) -> datetime:
 
 
 def load_token() -> dict | None:
+    from .fsutil import read_json
+    t = read_json(TOKEN_FILE)
     try:
-        t = json.loads(TOKEN_FILE.read_text())
-        if datetime.fromisoformat(t["expires_at"]) > now_ist() and t.get("access_token"):
+        if t and datetime.fromisoformat(t["expires_at"]) > now_ist() and t.get("access_token"):
             return t
     except Exception:
         pass
@@ -180,10 +181,11 @@ def load_token() -> dict | None:
 
 
 def save_token(access_token: str, user: str | None = None) -> dict:
+    from .fsutil import atomic_write_json
     now = now_ist()
     t = {"access_token": access_token, "obtained_at": now.isoformat(timespec="seconds"),
          "expires_at": token_expiry(now).isoformat(timespec="seconds"), "user": user}
-    TOKEN_FILE.write_text(json.dumps(t, indent=2))
+    atomic_write_json(TOKEN_FILE, t)
     _PROVIDER_CACHE.clear()
     return t
 

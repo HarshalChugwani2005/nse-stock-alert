@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .config import DATA_DIR, STATE_DIR
+from .fsutil import atomic_write_json, read_json
 from .market import now_ist
 from .verdict import one_line
 
@@ -140,16 +141,14 @@ def send_telegram(cfg: dict, text: str) -> bool:
 
 
 def _load_outbox() -> list[dict]:
-    try:
-        return json.loads(OUTBOX_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    data = read_json(OUTBOX_FILE, [])
+    return data if isinstance(data, list) else []
 
 
 def _save_outbox(items: list[dict]):
     try:
         if items:
-            OUTBOX_FILE.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            atomic_write_json(OUTBOX_FILE, items, indent=None, default=None, ensure_ascii=False)
         else:
             OUTBOX_FILE.unlink(missing_ok=True)
     except OSError as e:
@@ -197,9 +196,9 @@ def flush_outbox(cfg: dict) -> int:
 class AlertManager:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        raw = read_json(COOLDOWN_FILE, {})
         try:
-            raw = json.loads(COOLDOWN_FILE.read_text())
-            self.sent = {k: datetime.fromisoformat(v) for k, v in raw.items()}
+            self.sent = {k: datetime.fromisoformat(v) for k, v in (raw or {}).items()}
         except Exception:
             self.sent = {}
 
@@ -211,7 +210,7 @@ class AlertManager:
         # Entries older than both the cooldown and a day can never block anything again.
         horizon = now_ist() - max(self.cooldown, timedelta(days=1))
         self.sent = {k: v for k, v in self.sent.items() if v >= horizon}
-        COOLDOWN_FILE.write_text(json.dumps({k: v.isoformat() for k, v in self.sent.items()}))
+        atomic_write_json(COOLDOWN_FILE, {k: v.isoformat() for k, v in self.sent.items()}, indent=None, default=None)
 
     def should_send(self, sig: dict, now: datetime) -> bool:
         last = self.sent.get(sig["key"])

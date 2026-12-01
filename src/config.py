@@ -11,6 +11,8 @@ from pathlib import Path
 
 import yaml
 
+from .fsutil import atomic_write
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 CACHE_DIR = DATA_DIR / "cache"
@@ -56,7 +58,7 @@ def write_env_file(values: dict[str, str], path: Path | None = None) -> None:
         else:
             out.append(line)
     out += [f"{k}={v}" for k, v in remaining.items()]
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    atomic_write(path, "\n".join(out) + "\n")
 
 
 def _migrate_secrets(path: Path) -> None:
@@ -124,8 +126,7 @@ def _write_yaml(path: Path, data: dict) -> None:
             merged += blocks.get(at.get(i), [])
             merged.append(line)
         out = "\n".join(merged + tail) + "\n"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(out)
+    atomic_write(path, out)
 
 
 # Defaults for settings added after the first release, so older config.yaml files keep working.

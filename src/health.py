@@ -16,6 +16,7 @@ import logging
 from datetime import datetime
 
 from .config import STATE_DIR
+from .fsutil import atomic_write_json, read_json
 
 log = logging.getLogger(__name__)
 HEALTH_FILE = STATE_DIR / "health.json"
@@ -125,17 +126,17 @@ class FeedMonitor:
 
     def _write(self, now: datetime | None = None):
         try:
-            HEALTH_FILE.write_text(json.dumps(
+            atomic_write_json(
+                HEALTH_FILE,
                 {"updated": now.isoformat(timespec="seconds") if now else None,
                  "problems": {n: {"title": TITLES[n], "since": p["since"].isoformat(timespec="seconds"),
                                   "detail": p.get("detail", ""), "alerted": p["alerted"]}
-                              for n, p in self.problems.items()}}, indent=1))
+                              for n, p in self.problems.items()}},
+                indent=1,
+            )
         except OSError as e:
             log.error("Could not save health.json: %s", e)
 
 
 def load_saved() -> dict | None:
-    try:
-        return json.loads(HEALTH_FILE.read_text())
-    except Exception:
-        return None
+    return read_json(HEALTH_FILE, None)

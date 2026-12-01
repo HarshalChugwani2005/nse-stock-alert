@@ -26,6 +26,7 @@ from . import upstox
 from . import verdict as vd
 from .alerts import AlertManager, alerts_today, flush_outbox, send_telegram
 from .config import STATE_DIR
+from .fsutil import atomic_write, atomic_write_json, read_json
 from .data import (LAST_SOURCE, drop_incomplete_bar, get_daily, get_intraday, interval_minutes, resample_bars,
                    source_note)
 from .board import LiveBoard, format_board
@@ -164,10 +165,8 @@ class LiveEngine:
     # ------------------------------------------------------------ persisted state (thread-safe)
     @staticmethod
     def _load_state() -> dict:
-        try:
-            return json.loads(ENGINE_STATE.read_text())
-        except Exception:
-            return {}
+        data = read_json(ENGINE_STATE, {})
+        return data if isinstance(data, dict) else {}
 
     def get_state(self, key, default=None):
         with self._lock:
@@ -180,7 +179,7 @@ class LiveEngine:
             else:
                 self._state[key] = value
             try:
-                ENGINE_STATE.write_text(json.dumps(self._state, indent=2))
+                atomic_write_json(ENGINE_STATE, self._state)
             except OSError as e:
                 log.error("Could not save engine state: %s", e)
 
@@ -443,7 +442,7 @@ class LiveEngine:
 
     def _write_latest(self):
         try:
-            LATEST_FILE.write_text(json.dumps(self._latest, indent=2, default=str))
+            atomic_write_json(LATEST_FILE, self._latest)
         except OSError as e:
             log.error("Could not write latest.json: %s", e)
 
@@ -862,7 +861,7 @@ class LiveEngine:
                 self.reload_config_if_changed()
                 flush_outbox(self.cfg)  # alerts that failed while the network was down
                 now = now_ist()
-                HEARTBEAT_FILE.write_text(now.isoformat(timespec="seconds"))
+                atomic_write(HEARTBEAT_FILE, now.isoformat(timespec="seconds"))
                 self.maybe_code_warning()
                 if in_session(now):
                     self.maybe_upstox_reminder(now)

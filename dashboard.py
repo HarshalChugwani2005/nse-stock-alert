@@ -19,6 +19,7 @@ from src.alerts import ALERT_LOG
 from src.config import MODEL_DIR, STATE_DIR, load_config
 from src.data import get_daily, get_intraday
 from src.features import intraday_features
+from src.fsutil import read_json
 from src.indicators import add_all
 from src.market import is_market_open, market_status, next_open, now_ist
 
@@ -50,8 +51,10 @@ def intraday(tickers: tuple, days: int = 5):
 def engine_snapshot(max_age_s: int = 420) -> dict | None:
     """The engine's latest scan (+ live LTP refreshes), if fresh – avoids a second download.
     With Upstox, scans run every 5 min and prices refresh every few seconds."""
+    snap = read_json(LATEST)
+    if not isinstance(snap, dict):
+        return None
     try:
-        snap = json.loads(LATEST.read_text())
         last = max(pd.Timestamp(snap["updated"]), pd.Timestamp(snap.get("ltp_updated") or snap["updated"]))
         return snap if (now_ist() - last).total_seconds() <= max_age_s else None
     except Exception:
@@ -100,7 +103,7 @@ _tg_ok = cfg["telegram"].get("enabled", True) and cfg["telegram"].get("bot_token
 if _age < 10:
     _mute = None
     try:
-        _mu = json.loads((STATE_DIR / "engine_state.json").read_text()).get("mute_until")
+        _mu = (read_json(STATE_DIR / "engine_state.json") or {}).get("mute_until")
         _mute = pd.Timestamp(_mu) if _mu and pd.Timestamp(_mu) > now else None
     except Exception:
         pass
@@ -148,11 +151,8 @@ with tab_trades:
         st.warning(f"Signals are **paper trades** until the forward record proves itself: {_why}.", icon="🧪")
     else:
         st.success(f"Signals are marked LIVE: {_why}. Still your decision; not investment advice.", icon="⚡")
-    try:
-        _td = json.loads(_trd.LIVE_FILE.read_text())
-    except Exception:
-        _td = None
-    _today = _td if _td and _td.get("session") == str(now.date()) else {}
+    _td = read_json(_trd.LIVE_FILE)
+    _today = _td if isinstance(_td, dict) and _td.get("session") == str(now.date()) else {}
     _opn, _cls = _today.get("open", []), _today.get("closed", [])
     if _opn:
         st.markdown("**Open positions**")
@@ -546,10 +546,7 @@ with tab_picks:
         st.markdown(f"**Forward record (paper):** {len(sw_rec)} period(s), {net.mean():+.2f}% per period after "
                     f"costs vs {bench.mean():+.2f}% for all stocks; beat them in {(net > bench).sum()}/{len(sw_rec)}.")
         st.dataframe(sw_rec, hide_index=True, width="stretch")
-    try:
-        sw_bt = json.loads(_swing.BACKTEST_FILE.read_text())
-    except Exception:
-        sw_bt = None
+    sw_bt = read_json(_swing.BACKTEST_FILE)
     if sw_bt:
         spans = [(f"{sw_bt['before'].get('from', '')[:7]} to {sw_bt['split'][:7]} (not used to choose it)",
                   sw_bt["before"]), (f"{sw_bt['split'][:7]} to {sw_bt['after'].get('to', '')[:7]}", sw_bt["after"])]
@@ -570,8 +567,9 @@ with tab_picks:
                    "index are missing (survivorship bias): the back-test flatters both columns, momentum most. "
                    "Momentum can also fall hard when the market turns (see the worst period).")
     if _research.RESULTS_FILE.exists():
-        with st.expander("Strategy research: every algorithm on the same test (`python app.py research`)"):
-            rr = json.loads(_research.RESULTS_FILE.read_text())
+        rr = read_json(_research.RESULTS_FILE)
+        if isinstance(rr, dict):
+          with st.expander("Strategy research: every algorithm on the same test (`python app.py research`)"):
             st.caption(f"Walk-forward test {rr['test_span']}, top {rr['top_n']} of {rr['universe_size']} stocks, "
                        f"costs {rr['costs_pct_round_trip']}. Ranked on periods 1-3; P4 never used to rank. "
                        f"Run {pd.Timestamp(rr['generated_at']):%d %b %Y %H:%M}.")
@@ -666,10 +664,10 @@ with tab_model:
                         ("intraday", "Intraday model — P(the stock beats the NIFTY over 30 min)")):
         p = MODEL_DIR / f"{name}_metrics.json"
         st.markdown(f"**{label}**")
-        if not p.exists():
+        m = read_json(p)
+        if not isinstance(m, dict):
             st.info("Not trained yet.")
             continue
-        m = json.loads(p.read_text())
         k = st.columns(4)
         k[0].metric("Test accuracy", f"{m['accuracy'] * 100:.1f}%",
                     f"{(m['accuracy'] - m['baseline_accuracy']) * 100:+.1f} pts vs baseline")
@@ -703,8 +701,8 @@ with tab_model:
                 for f in m["folds"]))
         st.write("Most important features:", ", ".join(f[0] for f in m["top_features"]))
         cp = MODEL_DIR / f"{name}_candidate_metrics.json"
-        if cp.exists():
-            c = json.loads(cp.read_text())
+        c = read_json(cp)
+        if isinstance(c, dict):
             st.info(f"Last retrain ({c['trained_at'][:10]}) was not used: {c.get('promotion_reason')}.")
         st.divider()
 

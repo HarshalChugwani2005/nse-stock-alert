@@ -44,7 +44,7 @@ DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top
             "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
             "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw",
             "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126,
-            "tax_rate": 0.20}
+            "tax_rate": 0.20, "regime_mode": "rebalance"}
 BACKTEST_MAX_AGE_DAYS = 7
 
 
@@ -58,6 +58,8 @@ def settings(cfg: dict) -> dict:
         raise ValueError(f"Unknown swing.score '{s['score']}'. Use 'raw' or 'vol_scaled'.")
     if s["universe_mode"] not in ("index", "turnover"):
         raise ValueError(f"Unknown swing.universe_mode '{s['universe_mode']}'. Use 'index' or 'turnover'.")
+    if s["regime_mode"] not in ("rebalance", "daily"):
+        raise ValueError(f"Unknown swing.regime_mode '{s['regime_mode']}'. Use 'rebalance' or 'daily'.")
     return s
 
 
@@ -155,6 +157,65 @@ def latest(cfg: dict, panel: pd.DataFrame) -> pd.DataFrame:
     return day.dropna(subset=["score"]).sort_values("score", ascending=False)
 
 
+def _backtest_daily_regime(panel: pd.DataFrame, scored: pd.DataFrame, mkt: pd.DataFrame,
+                           dates: np.ndarray, h: int, n: int, buf: int, utop: int | None,
+                           s: dict) -> list[pd.DataFrame]:
+    """Daily-return backtest for regime_mode='daily': index close below 200-DMA scales exposure
+    to below_ma_exposure from the next session until it closes above again (0% on cash)."""
+    cl_m = pd.to_numeric(mkt["Close"], errors="coerce")
+    ma_m = cl_m.rolling(200).mean()
+    below = float(s["below_ma_exposure"])
+    # Shift by 1 so today's close determines tomorrow's exposure.
+    exp_daily = pd.Series(np.where(ma_m.isna() | (cl_m > ma_m), 1.0, below), index=mkt.index).shift(1).fillna(1.0)
+    open_mat = panel.pivot(columns="ticker", values="Open")
+    close_mat = panel.pivot(columns="ticker", values="Close")
+    all_days = list(open_mat.index)
+    day_pos = {d: i for i, d in enumerate(all_days)}
+    by_day = {d: g for d, g in scored.groupby(level=0, sort=True)}
+    cost = float(s["cost_pct"]) / 100
+    fwd = f"fwd_{h}"
+    runs = []
+    for off in range(0, h, max(1, h // 10)):
+        sub_days = [d for d in sorted(by_day) if d >= dates[off]]
+        out, prev = [], []
+        for d in sub_days[::h]:
+            i0 = day_pos.get(d)
+            if i0 is None or i0 + h + 1 >= len(all_days):
+                continue
+            day = by_day[d]
+            day = day[day[fwd].notna() & day["score"].notna()]
+            if utop is not None and "adv" in day.columns:
+                day = day[day["adv"].notna()].nlargest(int(utop), "adv")
+            if len(day) < 4 * n:
+                continue
+            if buf > n:
+                ranked = day.sort_values("score", ascending=False)["ticker"].astype(str).tolist()
+                names = select_holdings(ranked, prev, top_n=n, buffer_n=buf)
+            else:
+                names = day.nlargest(n, "score")["ticker"].astype(str).tolist()
+            # Daily portfolio returns from next open (i0+1) to exit open (i0+h+1)
+            eq = 1.0
+            for j in range(i0 + 1, i0 + h + 2):
+                dt = all_days[j]
+                if j == i0 + 1:
+                    r_j = (close_mat.iloc[j][names] / open_mat.iloc[j][names] - 1).mean()
+                elif j == i0 + h + 1:
+                    r_j = (open_mat.iloc[j][names] / close_mat.iloc[j - 1][names] - 1).mean()
+                else:
+                    r_j = (close_mat.iloc[j][names] / close_mat.iloc[j - 1][names] - 1).mean()
+                if pd.notna(r_j):
+                    eq *= 1.0 + float(r_j) * float(exp_daily.get(dt, 1.0))
+            gross = eq - 1.0
+            turnover = len(set(names) - set(prev)) / n
+            net = gross - cost * turnover
+            out.append({"date": d, "fold": 0, "gross": gross, "net": net,
+                        "after_tax_net": net, "bench": float(day[fwd].mean()), "turnover": turnover})
+            prev = names
+        if out:
+            runs.append(pd.DataFrame(out))
+    return runs
+
+
 # ---------------------------------------------------------------- back-test
 def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) -> dict:
     """The rule over the whole history, once for every possible rebalance day (so no lucky
@@ -177,10 +238,13 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
         exp_map = exp_s.to_dict()
     dates = np.sort(panel.index.unique())
     split = pd.Timestamp(dates[int(len(dates) * 0.6)])
-    runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]),
-                                buffer_n=buf if buf > n else None, exposure=exp_map,
-                                universe_top_n=utop, tax_rate=float(s["tax_rate"]))
-            for off in range(0, h, max(1, h // 10))]
+    if s.get("regime_filter") and s.get("regime_mode") == "daily" and mkt is not None and len(mkt) >= 200:
+        runs = _backtest_daily_regime(panel, scored, mkt, dates, h, n, buf, utop, s)
+    else:
+        runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]),
+                                    buffer_n=buf if buf > n else None, exposure=exp_map,
+                                    universe_top_n=utop, tax_rate=float(s["tax_rate"]))
+                for off in range(0, h, max(1, h // 10))]
     runs = [r for r in runs if not r.empty]
     if not runs:
         raise RuntimeError("Not enough history for a swing back-test.")

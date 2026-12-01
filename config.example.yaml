@@ -219,6 +219,7 @@ swing:
   turnover_window_days: 126
   # Short-term capital gains tax rate (verify current Indian STCG rate; all holds treated as <12m).
   tax_rate: 0.20
+  regime_mode: rebalance
   cost_pct: 0.3
   send_at: '16:00'
   require_edge: true

@@ -178,7 +178,7 @@ DEFAULTS = {
               "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw",
               "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126,
               # Short-term capital gains tax rate (verify current Indian STCG rate; all holds treated as <12m).
-              "tax_rate": 0.20},
+              "tax_rate": 0.20, "regime_mode": "rebalance"},
     "signals": {
         "quiet_after_open_minutes": 15,
         "confluence": {"enabled": True, "min_signals": 2, "window_minutes": 15},

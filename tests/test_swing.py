@@ -182,3 +182,14 @@ def test_tax_rate_reduces_after_tax_cagr(env):
     assert bt0["all"]["after_tax_pct_per_year"] == bt0["all"]["net_pct_per_year"]
     assert bt20["all"]["after_tax_pct_per_year"] <= bt20["all"]["net_pct_per_year"]
     assert bt20["all"]["gross_pct_per_year"] >= bt20["all"]["net_pct_per_year"]
+
+
+def test_regime_mode_daily_backtest(env):
+    cfg, daily = env
+    mkt = pd.DataFrame({"Close": np.linspace(200, 100, len(DAYS)),
+                        "Open": np.linspace(200, 100, len(DAYS))}, index=DAYS)
+    panel = swing.build(cfg, _upto(daily, DAYS[-30]), mkt)
+    bt_reb = swing.backtest({**cfg, "swing": {**cfg["swing"], "regime_filter": True, "regime_mode": "rebalance"}}, panel, mkt=mkt)
+    bt_day = swing.backtest({**cfg, "swing": {**cfg["swing"], "regime_filter": True, "regime_mode": "daily"}}, panel, mkt=mkt)
+    assert bt_reb["calendars"] == bt_day["calendars"]
+    assert "all" in bt_day and bt_day["all"]["net_pct_per_year"] != 0.0

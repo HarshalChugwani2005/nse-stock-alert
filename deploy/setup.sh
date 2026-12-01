@@ -12,6 +12,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 APP_DIR=$(pwd)
 APP_USER=$(id -un)
+if [ -z "${DASHBOARD_ADDRESS:-}" ] && [ -f .deploy_address ]; then
+  DASHBOARD_ADDRESS=$(cat .deploy_address)
+fi
 ADDRESS=${DASHBOARD_ADDRESS:-127.0.0.1}
 
 if [ "$APP_USER" = "root" ]; then
@@ -24,6 +27,7 @@ case "$ADDRESS" in
   *) echo "DASHBOARD_ADDRESS=$ADDRESS looks public. The dashboard has no login: use 127.0.0.1 or a Tailscale 100.x address."
      exit 1 ;;
 esac
+echo "$ADDRESS" > .deploy_address
 
 echo "== System packages and the India time zone"
 sudo apt-get update -y
@@ -48,8 +52,9 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 [ -x .venv/bin/python ] || uv venv --python 3.13 .venv
 uv pip install --python .venv/bin/python -r requirements-dev.txt
-.venv/bin/python -c "import hashlib;print(hashlib.sha256(open('requirements.txt','rb').read()).hexdigest())" > .venv/installed.ok
+.venv/bin/python -c "import hashlib;h=hashlib.sha256();[h.update(open(f,'rb').read()) for f in ('requirements.txt','requirements-dev.txt')];print(h.hexdigest())" > .venv/installed.ok
 mkdir -p data models logs
+[ -f config.yaml ] || cp config.example.yaml config.yaml
 
 echo "== Checking the install with the test suite"
 .venv/bin/python -m pytest -q

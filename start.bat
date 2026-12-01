@@ -25,8 +25,12 @@ set "OLDHASH="
 if exist ".venv\installed.ok" set /p OLDHASH=<".venv\installed.ok"
 if not "%REQHASH%"=="%OLDHASH%" (
   echo Installing required packages - this takes a few minutes the first time...
-  ".venv\Scripts\python.exe" -m pip install --upgrade pip
-  ".venv\Scripts\python.exe" -m pip install -r requirements.txt || (echo Install failed. & pause & exit /b 1)
+  where uv >nul 2>nul
+  if not errorlevel 1 (
+    uv pip install --python ".venv\Scripts\python.exe" -r requirements.txt || (echo Install failed. & pause & exit /b 1)
+  ) else (
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt || (echo Install failed. & pause & exit /b 1)
+  )
   >".venv\installed.ok" echo %REQHASH%
 )
 

@@ -19,8 +19,11 @@ REQHASH=$(.venv/bin/python -c "import hashlib;print(hashlib.sha256(open('require
 OLDHASH=$(cat .venv/installed.ok 2>/dev/null || true)
 if [ "$REQHASH" != "$OLDHASH" ]; then
   echo "Installing required packages - this takes a few minutes the first time..."
-  .venv/bin/python -m pip install --upgrade pip
-  .venv/bin/python -m pip install -r requirements.txt
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python .venv/bin/python -r requirements.txt
+  else
+    .venv/bin/python -m pip install -r requirements.txt
+  fi
   echo "$REQHASH" > .venv/installed.ok
 fi
 

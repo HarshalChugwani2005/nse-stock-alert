@@ -18,6 +18,7 @@ STATE_DIR = DATA_DIR / "state"
 MODEL_DIR = ROOT / "models"
 LOG_DIR = ROOT / "logs"
 CONFIG_FILE = ROOT / "config.yaml"
+EXAMPLE_CONFIG_FILE = ROOT / "config.example.yaml"
 ENV_FILE = ROOT / ".env"
 # (config section, key) -> environment / .env variable
 SECRET_KEYS = {("telegram", "bot_token"): "TELEGRAM_BOT_TOKEN", ("telegram", "chat_id"): "TELEGRAM_CHAT_ID",
@@ -193,9 +194,11 @@ def _merge_defaults(cfg: dict, defaults: dict) -> dict:
 
 def load_config(path: str | Path | None = None) -> dict:
     path = Path(path) if path else CONFIG_FILE
+    if path == CONFIG_FILE and not path.exists() and EXAMPLE_CONFIG_FILE.exists():
+        path.write_text(EXAMPLE_CONFIG_FILE.read_text(encoding="utf-8"), encoding="utf-8")
     _migrate_secrets(path)
     with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+        cfg = yaml.safe_load(f) or {}
     _merge_defaults(cfg, DEFAULTS)
 
     env = read_env_file()

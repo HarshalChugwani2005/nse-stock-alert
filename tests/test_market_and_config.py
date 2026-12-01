@@ -61,3 +61,16 @@ def test_secrets_go_to_env_not_yaml(sandbox, monkeypatch):
     config.save_config(cfg, path)
     assert "99" not in path.read_text() and "TELEGRAM_CHAT_ID=99" in config.ENV_FILE.read_text()
     assert cfg["signals"]["confluence"]["min_signals"] == 2   # defaults merged
+
+
+def test_load_config_copies_example_when_missing(sandbox, monkeypatch):
+    cfg_path = sandbox["dir"] / "config.yaml"
+    ex_path = sandbox["dir"] / "config.example.yaml"
+    ex_path.write_text(yaml.safe_dump({"watchlist": ["INFY.NS"]}), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_FILE", cfg_path)
+    monkeypatch.setattr(config, "EXAMPLE_CONFIG_FILE", ex_path)
+    assert not cfg_path.exists()
+    cfg = config.load_config()
+    assert cfg_path.exists()
+    assert cfg["watchlist"] == ["INFY.NS"]
+    assert cfg["trading"]["max_open"] == 5

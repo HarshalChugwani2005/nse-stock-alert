@@ -4,3 +4,5 @@ logs/
 __pycache__/
 .venv/
 .env
+config.yaml
+.deploy_address

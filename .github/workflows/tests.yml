@@ -1,4 +1,4 @@
-# Runs the test suite on every push and pull request. Windows + Python 3.13, the setup the app runs on.
+# Runs the test suite on every push and pull request across Windows (local PC) and Ubuntu (server).
 # Tests never touch the network, Upstox or Telegram (tests/conftest.py); the live Upstox tests stay
 # skipped because NSE_LIVE_TESTS is not set here.
 name: tests
@@ -18,7 +18,11 @@ concurrency:
 
 jobs:
   pytest:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +39,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
+
+      - name: Check shell scripts (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: bash -n deploy/setup.sh deploy/update.sh start.sh
 
       - name: Run tests
         run: python -m pytest -q

@@ -13,8 +13,10 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import threading
 import time
+import urllib.request
 from datetime import datetime, timedelta
 from datetime import time as dtime
 
@@ -25,7 +27,7 @@ from . import signals as sg
 from . import upstox
 from . import verdict as vd
 from .alerts import AlertManager, alerts_today, flush_outbox, send_telegram
-from .config import STATE_DIR
+from .config import STATE_DIR, read_env_file
 from .fsutil import atomic_write, atomic_write_json, read_json
 from .data import (LAST_SOURCE, drop_incomplete_bar, get_daily, get_intraday, interval_minutes, resample_bars,
                    source_note)
@@ -57,6 +59,17 @@ SCAN_UNTIL = dtime(15, 31)  # one scan just after 15:30 catches the 15:25 bar
 def in_session(now: datetime) -> bool:
     """Market hours plus a minute after the close for the last bar."""
     return is_trading_day(now) and OPEN <= now.time() <= SCAN_UNTIL
+
+
+def ping_heartbeat(timeout: int = 5) -> None:
+    """Ping external dead-man's switch URL (HEALTHCHECK_URL in env or .env); never raises."""
+    url = os.getenv("HEALTHCHECK_URL") or read_env_file().get("HEALTHCHECK_URL")
+    if not url:
+        return
+    try:
+        urllib.request.urlopen(url, timeout=timeout).read()
+    except Exception:
+        pass
 
 
 def next_bar_close(now: datetime, bar_min: int, settle_s: float) -> datetime:
@@ -105,6 +118,15 @@ class LiveEngine:
         self.health = FeedMonitor(cfg)
         self.board = LiveBoard(cfg, self.get_state, self.set_state)
         self.code = CodeWatch()
+        self._next_heartbeat = 0.0
+
+    def maybe_ping_heartbeat(self, now_mono: float | None = None) -> bool:
+        t = time.monotonic() if now_mono is None else now_mono
+        if t < self._next_heartbeat:
+            return False
+        self._next_heartbeat = t + 60.0
+        ping_heartbeat()
+        return True
 
     def scan_list(self) -> list[str]:
         """Watchlist + stocks the market scanner promoted (hot right now)."""
@@ -815,6 +837,7 @@ class LiveEngine:
             self.maybe_scan_market(now_ist(), client)
         self.health.check(now_ist())
         self.maybe_update_board(now_ist())
+        self.maybe_ping_heartbeat()
         streaming = self.stream is not None and self.stream.healthy()
         step = (float(d.get("stream_tick_seconds", 1)) if streaming
                 else float(d.get("ltp_seconds", 5)) if client is not None else 30.0)
@@ -862,6 +885,7 @@ class LiveEngine:
                 flush_outbox(self.cfg)  # alerts that failed while the network was down
                 now = now_ist()
                 atomic_write(HEARTBEAT_FILE, now.isoformat(timespec="seconds"))
+                self.maybe_ping_heartbeat()
                 self.maybe_code_warning()
                 if in_session(now):
                     self.maybe_upstox_reminder(now)

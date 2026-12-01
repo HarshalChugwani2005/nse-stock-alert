@@ -165,3 +165,35 @@ def test_trade_signals_through_the_engine(sandbox, monkeypatch, tmp_path):
     eng.fast_tick(client)
     assert "SELL (exit long) TCS" in sent[-1] and "target hit" in sent[-1]
     assert len(trader.load_record()) == 1
+
+
+def test_ping_heartbeat_reads_env_and_never_raises(sandbox, monkeypatch):
+    from src import config
+    cfg = copy.deepcopy(load_config())
+    cfg["watchlist"] = ["TCS.NS"]
+    cfg["signals"]["ml"]["enabled"] = False
+    monkeypatch.setattr(live.mdl, "load", lambda name: None)
+
+    called = []
+    class _Resp:
+        def read(self):
+            return b"OK"
+    def fake_urlopen(url, timeout=5):
+        called.append(url)
+        if "fail" in url:
+            raise OSError("network down")
+        return _Resp()
+
+    monkeypatch.setattr(live.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("HEALTHCHECK_URL", "https://hc-ping.com/test-id")
+    eng = live.LiveEngine(cfg)
+    assert eng.maybe_ping_heartbeat(now_mono=100.0) is True
+    assert eng.maybe_ping_heartbeat(now_mono=120.0) is False  # throttled within 60s
+    assert eng.maybe_ping_heartbeat(now_mono=161.0) is True
+    assert called == ["https://hc-ping.com/test-id", "https://hc-ping.com/test-id"]
+
+    # Also reads from .env and swallows errors
+    monkeypatch.delenv("HEALTHCHECK_URL")
+    config.ENV_FILE.write_text("HEALTHCHECK_URL=https://hc-ping.com/fail\n", encoding="utf-8")
+    live.ping_heartbeat()  # must not raise
+    assert called[-1] == "https://hc-ping.com/fail"

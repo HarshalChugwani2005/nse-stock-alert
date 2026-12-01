@@ -209,6 +209,11 @@ swing:
   strategy: momentum 12-1m
   hold_days: 20
   top_n: 10
+  # Rank buffer: keep an existing holding while it stays in the top buffer_n (cuts churn).
+  buffer_n: 20
+  regime_filter: false
+  below_ma_exposure: 0.5
+  score: raw
   cost_pct: 0.3
   send_at: '16:00'
   require_edge: true

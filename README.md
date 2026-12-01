@@ -175,6 +175,7 @@ Everything in the Settings tab is stored in `config.yaml`, which you can also ed
   (`every_seconds` when logged in, `no_login_every_minutes` without), what counts as unusual (`min_rvol`,
   `min_move_atr`, `min_turnover_cr`), and `max_promoted` / `hold_minutes` for stocks added to the live scan.
 - `board` – the pinned live board: `enabled`, `every_seconds` (60), `pin`.
+- `swing` – monthly momentum portfolio: `strategy`, `hold_days` (20), `top_n` (10), `buffer_n` (20 — keep existing holdings while in the top `buffer_n` to reduce churn), `regime_filter` (`false` — when `true`, scale exposure to `below_ma_exposure` [0.5] if NIFTY is below its 200-DMA), `score` (`raw` | `vol_scaled`), `cost_pct` (0.3), `send_at` (`'16:00'`), `require_edge`.
 - `training.universe` – which index the models also learn from (`nifty50 | nifty100 | nifty200 | nifty500 | watchlist`).
 - `health` – the stale-feed alarm: `stale_seconds` (failed price requests), `frozen_minutes` (no price
   changed at all), `bars_grace_minutes`, `scan_fail_minutes`.
@@ -315,11 +316,25 @@ Two findings shaped this feature:
   2019-2023, which was not used to choose it.
 
 How it runs: on a rebalance day the engine ranks the universe after the close (16:00 IST) by the return
-from 12 months ago to 1 month ago, and sends the top 10 to Telegram: buy at the next open, equal amounts,
-hold until the next rebalance 20 sessions later. Stocks still in the top 10 are kept; about a quarter of
-the portfolio changes each month. Entry prices fill in from the next open, and every finished period is
-recorded in `data/swing_record.csv` against the equal-weight universe. Settings: `swing:` in `config.yaml`
-(strategy, hold_days, top_n, cost_pct = delivery round trip, require_edge).
+from 12 months ago to 1 month ago (`score: raw`, or divided by 63-day volatility with `score: vol_scaled`),
+and sends the top 10 to Telegram: buy at the next open, equal amounts, hold until the next rebalance 20
+sessions later. Existing holdings that remain in the top `buffer_n` (default 20) are kept to cut churn;
+the rest are swapped. Entry prices fill in from the next open, and every finished period is recorded in
+`data/swing_record.csv` against the equal-weight universe. Settings: `swing:` in `config.yaml`
+(`strategy`, `hold_days`, `top_n`, `buffer_n`, `regime_filter`, `below_ma_exposure`, `score`, `cost_pct`,
+`require_edge`).
+
+Benchmark across 10 rebalance calendars (NIFTY 200, 0.3% delivery costs; **absolute returns are inflated
+by survivorship bias** because today's index members are used):
+
+| Variant | Dec 2019 – Feb 2024 | Feb 2024 – Oct 2026 | Max DD (all) | Worst month | Turnover |
+|---|---|---|---|---|---|
+| Baseline (`buffer_n=10`, `raw`) | +73.0%/yr | +18.8%/yr | -32.9% | -41.7% | 0.27 |
+| `buffer_n=15` | +75.1%/yr | +22.5%/yr | -33.3% | -39.6% | 0.16 |
+| `buffer_n=20` | +75.1%/yr | +27.6%/yr | -31.9% | -35.2% | 0.13 |
+| `regime_filter=true` (`0.5`) | +65.0%/yr | +16.8%/yr | -28.6% | -41.7% | 0.27 |
+| `buffer_n=20` + `regime_filter=true` | +64.7%/yr | +23.8%/yr | -26.4% | -35.2% | 0.13 |
+| `score=vol_scaled` | +60.0%/yr | +16.0%/yr | -28.6% | -37.2% | 0.32 |
 
 **Read the back-test with care.** The universe is today's index members, so stocks that dropped out of the
 index are missing (survivorship bias): it flatters both the strategy and the benchmark, momentum most, so

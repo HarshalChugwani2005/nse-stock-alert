@@ -42,7 +42,7 @@ RECORD_FIELDS = ["entry_session", "exit_session", "strategy", "stocks", "turnove
                  "bench_pct", "best", "worst"]
 DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
             "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
-            "buffer_n": None, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}
+            "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}
 BACKTEST_MAX_AGE_DAYS = 7
 
 

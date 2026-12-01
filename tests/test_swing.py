@@ -154,7 +154,7 @@ def test_select_holdings_buffer_and_regime_and_vol_scaled(env):
     cfg, daily = env
     panel = swing.build(cfg, _upto(daily, DAYS[-30]), None)
     bt_implicit = swing.backtest(cfg, panel)
-    cfg_exp = {**cfg, "swing": {**cfg["swing"], "buffer_n": cfg["swing"]["top_n"],
+    cfg_exp = {**cfg, "swing": {**cfg["swing"], "buffer_n": 20,
                                 "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}}
     bt_explicit = swing.backtest(cfg_exp, panel)
     assert bt_implicit["all"] == bt_explicit["all"] and bt_implicit["turnover"] == bt_explicit["turnover"]

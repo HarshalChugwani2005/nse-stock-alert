@@ -64,7 +64,7 @@ def _fwd_col(h: int) -> str:
 
 
 def build_panel(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None,
-                sectors: dict[str, str] | None, horizons=HORIZONS) -> pd.DataFrame:
+                sectors: dict[str, str] | None, horizons=HORIZONS, adv_window: int = 126) -> pd.DataFrame:
     """Leak-free features at each close + forward returns of the trade that follows."""
     keep = DAILY_FEATURES + EXTRA  # cross-sectional columns are added once all stocks are in
     frames = []
@@ -73,11 +73,12 @@ def build_panel(daily: dict[str, pd.DataFrame], mkt: pd.DataFrame | None,
             continue
         f = add_slow_features(daily_features(df, mkt))
         c, o = f["Close"], f["Open"]
+        f["adv"] = (c * f["Volume"]).rolling(adv_window, min_periods=min(adv_window, 20)).mean()
         f["fwd_1i"] = c.shift(-1) / o.shift(-1) - 1              # next session, open -> close
         for h in horizons:
             if h > 1:
                 f[f"fwd_{h}"] = o.shift(-(h + 1)) / o.shift(-1) - 1  # next open -> open h sessions later
-        f = f.iloc[260:][keep + ["Open", "Close", "fwd_1i"] + [f"fwd_{h}" for h in horizons if h > 1]
+        f = f.iloc[260:][keep + ["Open", "Close", "adv", "fwd_1i"] + [f"fwd_{h}" for h in horizons if h > 1]
                          ].astype("float32")
         f["ticker"] = t
         frames.append(f)
@@ -132,7 +133,8 @@ ML_MODELS = ("LightGBM classifier", "LightGBM regressor", "LightGBM ranker", "Li
 
 
 def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = None,
-               buffer_n: int | None = None, exposure: dict | None = None) -> pd.DataFrame:
+               buffer_n: int | None = None, exposure: dict | None = None,
+               universe_top_n: int | None = None) -> pd.DataFrame:
     """scored: test rows with 'score', fwd return, 'fold'. One row per rebalance period."""
     fwd = _fwd_col(h)
     if cost_pct is None:
@@ -144,6 +146,8 @@ def _portfolio(scored: pd.DataFrame, h: int, n: int, cost_pct: float | None = No
     for d in days[::h]:
         day = by_day[d]
         day = day[day[fwd].notna() & day["score"].notna()]
+        if universe_top_n is not None and "adv" in day.columns:
+            day = day[day["adv"].notna()].nlargest(int(universe_top_n), "adv")
         if len(day) < 4 * n:
             continue
         if buffer_n is not None and buffer_n > n:

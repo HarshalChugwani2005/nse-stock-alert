@@ -42,7 +42,8 @@ RECORD_FIELDS = ["entry_session", "exit_session", "strategy", "stocks", "turnove
                  "bench_pct", "best", "worst"]
 DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top_n": 10, "cost_pct": 0.3,
             "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
-            "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}
+            "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw",
+            "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126}
 BACKTEST_MAX_AGE_DAYS = 7
 
 
@@ -54,6 +55,8 @@ def settings(cfg: dict) -> dict:
         s["buffer_n"] = int(s["top_n"])
     if s["score"] not in ("raw", "vol_scaled"):
         raise ValueError(f"Unknown swing.score '{s['score']}'. Use 'raw' or 'vol_scaled'.")
+    if s["universe_mode"] not in ("index", "turnover"):
+        raise ValueError(f"Unknown swing.universe_mode '{s['universe_mode']}'. Use 'index' or 'turnover'.")
     return s
 
 
@@ -129,8 +132,9 @@ def completed(daily: dict, now: datetime) -> dict:
 def build(cfg: dict, daily: dict, mkt: pd.DataFrame | None) -> pd.DataFrame:
     """Feature panel (every stock, every day) with the forward return of a hold_days hold."""
     from . import model as mdl
-    h = int(settings(cfg)["hold_days"])
-    return research.build_panel(daily, mkt, mdl.sector_map(cfg), horizons=(h,))
+    s = settings(cfg)
+    return research.build_panel(daily, mkt, mdl.sector_map(cfg), horizons=(int(s["hold_days"]),),
+                                adv_window=int(s["turnover_window_days"]))
 
 
 def _score_panel(panel: pd.DataFrame, s: dict) -> pd.Series:
@@ -144,6 +148,8 @@ def latest(cfg: dict, panel: pd.DataFrame) -> pd.DataFrame:
     """Today's ranking: the newest day's rows, best score first."""
     s = settings(cfg)
     day = panel[panel.index == panel.index.max()].copy()
+    if s["universe_mode"] == "turnover" and "adv" in day.columns:
+        day = day[day["adv"].notna()].nlargest(int(s["turnover_top_n"]), "adv")
     day["score"] = _score_panel(day, s).to_numpy()
     return day.dropna(subset=["score"]).sort_values("score", ascending=False)
 
@@ -156,8 +162,10 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
     s = settings(cfg)
     h, n = int(s["hold_days"]), int(s["top_n"])
     buf = int(s["buffer_n"])
+    utop = int(s["turnover_top_n"]) if s["universe_mode"] == "turnover" else None
     fwd = f"fwd_{h}"
-    scored = panel[["ticker", fwd]].assign(score=_score_panel(panel, s).to_numpy(), fold=0)
+    cols = ["ticker", fwd] + (["adv"] if "adv" in panel.columns else [])
+    scored = panel[cols].assign(score=_score_panel(panel, s).to_numpy(), fold=0)
     scored = scored[scored["score"].notna()]
     exp_map = None
     if s.get("regime_filter") and mkt is not None and len(mkt) >= 200:
@@ -169,7 +177,7 @@ def backtest(cfg: dict, panel: pd.DataFrame, mkt: pd.DataFrame | None = None) ->
     dates = np.sort(panel.index.unique())
     split = pd.Timestamp(dates[int(len(dates) * 0.6)])
     runs = [research._portfolio(scored[scored.index >= dates[off]], h, n, cost_pct=float(s["cost_pct"]),
-                                buffer_n=buf if buf > n else None, exposure=exp_map)
+                                buffer_n=buf if buf > n else None, exposure=exp_map, universe_top_n=utop)
             for off in range(0, h, max(1, h // 10))]
     runs = [r for r in runs if not r.empty]
     if not runs:

@@ -214,6 +214,9 @@ swing:
   regime_filter: false
   below_ma_exposure: 0.5
   score: raw
+  universe_mode: index
+  turnover_top_n: 100
+  turnover_window_days: 126
   cost_pct: 0.3
   send_at: '16:00'
   require_edge: true

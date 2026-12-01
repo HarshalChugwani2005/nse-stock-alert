@@ -158,3 +158,17 @@ def test_select_holdings_buffer_and_regime_and_vol_scaled(env):
                                 "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw"}}
     bt_explicit = swing.backtest(cfg_exp, panel)
     assert bt_implicit["all"] == bt_explicit["all"] and bt_implicit["turnover"] == bt_explicit["turnover"]
+
+
+def test_universe_mode_turnover_filters_by_adv(env):
+    cfg, daily = env
+    # Give the first 12 tickers high volume so turnover_top_n=12 excludes the last 3
+    names = list(daily.keys())
+    for i, t in enumerate(names):
+        daily[t]["Volume"] = 1_000_000.0 if i < 12 else 10.0
+    panel = swing.build(cfg, _upto(daily, DAYS[-30]), None)
+    cfg_to = {**cfg, "swing": {**cfg["swing"], "universe_mode": "turnover", "turnover_top_n": 12, "top_n": 3}}
+    day = swing.latest(cfg_to, panel)
+    assert len(day) <= 12 and set(day["ticker"]).issubset(set(names[:12]))
+    bt = swing.backtest(cfg_to, panel)
+    assert bt["calendars"] == 5

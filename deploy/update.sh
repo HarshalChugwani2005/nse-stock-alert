@@ -155,7 +155,9 @@ for svc in "${to_restart[@]}"; do
     if [ "$before" != "$after" ] && [ "$svc" = "nse-engine" ]; then
       echo "Rolling back to $before..."
       git reset --hard "$before"
+      restore_cfg
       sync_deps
+      [ "$units_changed" = 1 ] && sync_units
       sudo systemctl restart "${to_restart[@]}"
     fi
     exit 1

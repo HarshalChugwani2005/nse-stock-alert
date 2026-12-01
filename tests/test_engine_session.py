@@ -197,3 +197,7 @@ def test_ping_heartbeat_reads_env_and_never_raises(sandbox, monkeypatch):
     config.ENV_FILE.write_text("HEALTHCHECK_URL=https://hc-ping.com/fail\n", encoding="utf-8")
     live.ping_heartbeat()  # must not raise
     assert called[-1] == "https://hc-ping.com/fail"
+
+    # Naive mute_until in state does not raise TypeError
+    eng.set_state("mute_until", "2099-01-01T12:00:00")
+    assert eng.muted_until().tzinfo is not None

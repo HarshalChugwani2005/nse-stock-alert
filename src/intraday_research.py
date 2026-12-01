@@ -48,7 +48,7 @@ HOLD_BARS = 12         # "60m" exit on 5-minute bars
 
 # ---------------------------------------------------------------- fills
 def run_events(f: pd.DataFrame, sig: np.ndarray, risk: np.ndarray, reward: np.ndarray, cost: float,
-               sq_min: int, hold_bars: int | None = None, ticker: str = "") -> list[dict]:
+               sq_min: int, hold_bars: int | None = None, ticker: str = "", bar_min: int = 5) -> list[dict]:
     """Fills signals the way trader.simulate() does: a signal (+1 long / -1 short) at bar i's close
     enters at bar i+1's open (same day only); a bar opening through the stop or target fills at the
     open; otherwise a bar touching the stop (checked first) or target fills at that level; after
@@ -57,7 +57,7 @@ def run_events(f: pd.DataFrame, sig: np.ndarray, risk: np.ndarray, reward: np.nd
     o, h, l, c = (f[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
     idx = f.index
     day = pd.factorize(pd.Index(idx.date))[0]
-    end_min = (idx.hour * 60 + idx.minute + 5).to_numpy()
+    end_min = (idx.hour * 60 + idx.minute + bar_min).to_numpy()
     n, trades, free = len(f), [], 0
     for i in np.flatnonzero(sig):
         if i < free or i + 1 >= n or day[i + 1] != day[i]:
@@ -97,10 +97,10 @@ def run_events(f: pd.DataFrame, sig: np.ndarray, risk: np.ndarray, reward: np.nd
 
 
 # ---------------------------------------------------------------- signals
-def _day_parts(f: pd.DataFrame):
+def _day_parts(f: pd.DataFrame, bar_min: int = 5):
     day = pd.Index(f.index.date)
     bar_no = pd.Series(1, index=f.index).groupby(day).cumsum().to_numpy() - 1
-    end_min = (f.index.hour * 60 + f.index.minute + 5).to_numpy()  # each bar's close, minutes
+    end_min = (f.index.hour * 60 + f.index.minute + bar_min).to_numpy()  # each bar's close, minutes
     return day, bar_no, end_min
 
 
@@ -109,9 +109,9 @@ def _first_per_day(cond: np.ndarray, day) -> np.ndarray:
     return cond & (s.groupby(np.asarray(day)).cumsum().to_numpy() == 1)
 
 
-def signals(f: pd.DataFrame, start_min: int, cut_min: int) -> dict[str, np.ndarray]:
+def signals(f: pd.DataFrame, start_min: int, cut_min: int, bar_min: int = 5) -> dict[str, np.ndarray]:
     """{setup name: +1 / -1 / 0 per bar} for an intraday_features() frame (with market columns)."""
-    day, bar_no, end_min = _day_parts(f)
+    day, bar_no, end_min = _day_parts(f, bar_min=bar_min)
     c, o, v = f["Close"].to_numpy(float), f["Open"].to_numpy(float), f["vol_ratio"].to_numpy(float)
     atr, vwap = f["atr"].to_numpy(float), f["vwap"].to_numpy(float)
     win = (end_min >= start_min) & (end_min <= cut_min)
@@ -189,7 +189,7 @@ def score(trades: pd.DataFrame, sessions: list[str]) -> dict:
 def run(cfg: dict, tickers: list[str] | None = None, sessions: int | None = None, save: bool = True) -> dict:
     """Replays every setup on the local 5-minute archive. Changes nothing but RESULTS_FILE."""
     from . import trader
-    from .data import get_daily, get_intraday_history
+    from .data import get_daily, get_intraday_history, interval_minutes
     from .features import intraday_features
     from .verdict import DEFAULTS as VD
 
@@ -201,6 +201,8 @@ def run(cfg: dict, tickers: list[str] | None = None, sessions: int | None = None
     tickers = tickers or list(cfg["watchlist"])
     idx_t = cfg.get("market_index", "^NSEI")
     interval = cfg["history"]["intraday_interval"]
+    bar_min = interval_minutes(interval)
+    hold_bars = max(1, 60 // bar_min)
     sessions = int(sessions or cfg["history"]["intraday_days"])
     intra = get_intraday_history(tickers + [idx_t], interval, sessions)
     mkt = intra.pop(idx_t, None)
@@ -221,12 +223,15 @@ def run(cfg: dict, tickers: list[str] | None = None, sessions: int | None = None
         risk = np.maximum(float(vc["stop_atr_mult"]) * f["atr"].to_numpy(float), px * float(vc["min_stop_pct"]) / 100)
         reward = risk * rr
         no_target = np.full_like(risk, np.inf)
-        for name, sig in signals(f, start_min, cut_min).items():
-            found.setdefault(f"{name}, ATR", []).extend(run_events(f, sig, risk, reward, cost, sq_min, None, t))
+        for name, sig in signals(f, start_min, cut_min, bar_min=bar_min).items():
+            found.setdefault(f"{name}, ATR", []).extend(
+                run_events(f, sig, risk, reward, cost, sq_min, None, t, bar_min=bar_min))
             found.setdefault(f"{name}, 60m", []).extend(
-                run_events(f, sig, risk, no_target, cost, sq_min, HOLD_BARS, t))
-        vf = trader.verdict_frame(f, trader._daily_trend_by_bar(daily.get(t), f.index), cfg.get("verdict"))
-        found.setdefault("verdict (current rules), ATR", []).extend(trader.simulate(f, vf, s, cost, t))
+                run_events(f, sig, risk, no_target, cost, sq_min, hold_bars, t, bar_min=bar_min))
+        vf = trader.verdict_frame(f, trader._daily_trend_by_bar(daily.get(t), f.index),
+                                  cfg.get("verdict"), bar_min=bar_min)
+        found.setdefault("verdict (current rules), ATR", []).extend(
+            trader.simulate(f, vf, s, cost, t, bar_min=bar_min))
 
     sess = sorted(all_sessions)
     rows = []

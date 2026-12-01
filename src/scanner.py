@@ -275,6 +275,8 @@ class Scanner:
         max_p = int(self.sc.get("max_promoted", 10))
         today = now.date().isoformat()
         sigs = []
+        for t in [t for t, p in self.promoted.items() if now - p["last_hot"] > hold or t in wl]:
+            del self.promoted[t]
         for r in rows:
             if not r["hot"]:
                 continue
@@ -289,8 +291,6 @@ class Scanner:
                 sigs.append({"ticker": t, "kind": "scanner", "direction": r["direction"], "price": r["price"],
                              "message": f"🔥 Market scanner: {_why(r)}. Added to the live scan.",
                              "key": f"{t}|scanner|{r['direction']}|{today}", "once_per_day": True})
-        for t in [t for t, p in self.promoted.items() if now - p["last_hot"] > hold or t in wl]:
-            del self.promoted[t]
         for r in rows:
             r["promoted"] = r["ticker"] in self.promoted
         adv = sum(r["chg_pct"] > 0 for r in rows)

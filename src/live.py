@@ -34,7 +34,7 @@ from .data import (LAST_SOURCE, drop_incomplete_bar, get_daily, get_intraday, in
 from .board import LiveBoard, format_board
 from .features import intraday_features
 from .health import FeedMonitor
-from .market import (CLOSE, OPEN, holiday_calendar_ok, is_trading_day, market_status,
+from .market import (CLOSE, IST, OPEN, holiday_calendar_ok, is_trading_day, market_status,
                      next_open, now_ist, session_finished_today)
 from .picks import compute_picks, format_saved
 from .version import CodeWatch, describe
@@ -216,6 +216,8 @@ class LiveEngine:
         if not v:
             return None
         until = datetime.fromisoformat(v)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=IST)
         if until <= now_ist():
             self.set_state("mute_until", None)
             return None

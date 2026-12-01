@@ -279,7 +279,9 @@ def mode_label(cfg: dict) -> tuple[str, str]:
 # ---------------------------------------------------------------- live engine side
 class Trader:
     def __init__(self, cfg: dict):
+        from .data import interval_minutes
         self.cfg = cfg
+        self.bar_min = interval_minutes((cfg.get("history") or {}).get("intraday_interval", "5m"))
         self.data = read_json(LIVE_FILE)
         self._mode_cache: tuple[str, tuple[str, str]] | None = None
 
@@ -391,8 +393,8 @@ class Trader:
             df = intra.get(p["ticker"])
             if df is None or df.empty:
                 continue
-            start = _ts(p["entry_time"]).floor("5min")
-            done = df[(df.index > start) & (df.index + pd.Timedelta(minutes=5) <= pd.Timestamp(now))]
+            start = _ts(p["entry_time"]).floor(f"{self.bar_min}min")
+            done = df[(df.index > start) & (df.index + pd.Timedelta(minutes=self.bar_min) <= _ts(now))]
             if p.get("bars_checked_to"):
                 done = done[done.index > _ts(p["bars_checked_to"])]
             for ts, b in done.iterrows():
@@ -520,7 +522,7 @@ def format_session(data: dict | None, now: datetime) -> str:
 
 # ---------------------------------------------------------------- back-test on the archive
 def verdict_frame(f: pd.DataFrame, trend_up: pd.Series | None, vcfg: dict | None = None,
-                  market_up: pd.Series | None = None) -> pd.DataFrame:
+                  market_up: pd.Series | None = None, bar_min: int = 5) -> pd.DataFrame:
     """Vectorised src.verdict.decide() for every bar of an intraday_features() frame, without the
     model vote. trend_up: daily EMA20>EMA50 per row (bool/NaN), from completed daily bars only.
     Returns action (BUY/SELL/AVOID), score, stop and target per row."""
@@ -551,14 +553,15 @@ def verdict_frame(f: pd.DataFrame, trend_up: pd.Series | None, vcfg: dict | None
     act[(act == "SELL") & (rsi <= 25).values] = "AVOID"
     act[(act != "AVOID") & (vr < float(c["min_vol_ratio"])).fillna(False).values] = "AVOID"
     hh, mm = (int(x) for x in str(c["no_new_trades_after"]).split(":"))
-    late = (f.index.hour * 60 + f.index.minute + 5) >= hh * 60 + mm  # bar close time
+    late = (f.index.hour * 60 + f.index.minute + bar_min) >= hh * 60 + mm  # bar close time
     act[(act != "AVOID") & late] = "AVOID"
     risk = np.maximum(c["stop_atr_mult"] * f["atr"], px * float(c["min_stop_pct"]) / 100)
     rr = c["target_atr_mult"] / c["stop_atr_mult"]
     return pd.DataFrame({"action": act, "score": score, "risk": risk, "reward": risk * rr}, index=f.index)
 
 
-def simulate(f: pd.DataFrame, vf: pd.DataFrame, s: dict, cost: float, ticker: str = "") -> list[dict]:
+def simulate(f: pd.DataFrame, vf: pd.DataFrame, s: dict, cost: float, ticker: str = "",
+             bar_min: int = 5) -> list[dict]:
     """Replays one stock. A signal at bar t's close enters at bar t+1's open; stops and targets fill
     at their level (stop first when one bar touches both, gaps fill at the open); a reversal exits
     at the signal bar's close; anything open is squared off at the close of the bar ending at
@@ -571,7 +574,7 @@ def simulate(f: pd.DataFrame, vf: pd.DataFrame, s: dict, cost: float, ticker: st
     acts, risks, rewards = vf["action"].to_numpy(), vf["risk"].to_numpy(float), vf["reward"].to_numpy(float)
     idx = f.index
     days = pd.Index(idx.date)
-    end_min = (idx.hour * 60 + idx.minute + 5).to_numpy()  # minute each bar closes
+    end_min = (idx.hour * 60 + idx.minute + bar_min).to_numpy()  # minute each bar closes
     sq_min, st_min, cut_min = sq.hour * 60 + sq.minute, start.hour * 60 + start.minute, cutoff.hour * 60 + cutoff.minute
     pos, pending, prev_act, prev_day = None, None, None, None
 
@@ -669,13 +672,14 @@ def _daily_trend_by_bar(daily: pd.DataFrame | None, index: pd.DatetimeIndex) -> 
 
 def backtest(cfg: dict, tickers: list[str] | None = None, sessions: int | None = None) -> dict:
     """Replays the trade rules over the local 5-minute archive. Changes nothing."""
-    from .data import get_daily, get_intraday_history
+    from .data import get_daily, get_intraday_history, interval_minutes
     from .features import intraday_features
     s = settings(cfg)
     cost = cost_pct(cfg)
     tickers = tickers or list(cfg["watchlist"])
     idx = cfg.get("market_index", "^NSEI")
     interval = cfg["history"]["intraday_interval"]
+    bar_min = interval_minutes(interval)
     sessions = int(sessions or cfg["history"]["intraday_days"])
     intra = get_intraday_history(tickers + [idx], interval, sessions)
     mkt_df = intra.pop(idx, None)
@@ -689,8 +693,9 @@ def backtest(cfg: dict, tickers: list[str] | None = None, sessions: int | None =
         if df is None or len(df) < 200:
             continue
         f = intraday_features(df)
-        vf = verdict_frame(f, _daily_trend_by_bar(daily.get(t), f.index), cfg.get("verdict"), market_up=mkt_up)
-        candidates += simulate(f, vf, s, cost, t)
+        vf = verdict_frame(f, _daily_trend_by_bar(daily.get(t), f.index), cfg.get("verdict"),
+                           market_up=mkt_up, bar_min=bar_min)
+        candidates += simulate(f, vf, s, cost, t, bar_min=bar_min)
     trades, skipped = apply_portfolio_rules(candidates, s)
     if not trades:
         return {"trades": 0, "candidates": len(candidates), "skipped": skipped}

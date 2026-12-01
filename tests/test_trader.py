@@ -151,6 +151,13 @@ def test_proven_rejects_noisy_positive_mean(tsand):
     assert trader.mode_label(CFG)[0] == "PAPER"
 
 
+def test_on_bars_handles_naive_now(tsand, bars):
+    tr = trader.Trader(CFG)
+    b = bars("2026-11-06", [100.0, 101.0, 102.0])
+    naive_now = datetime(2026, 11, 6, 9, 30)
+    assert tr.on_bars({"TCS.NS": b}, naive_now) == []
+
+
 def test_vectorised_verdict_matches_decide():
     rng = np.random.default_rng(0)
     n = 300

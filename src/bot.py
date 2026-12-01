@@ -231,8 +231,16 @@ class CommandBot:
 
     def cmd_swing(self, args):
         from . import swing
+        cap = (self.cfg.get("swing") or {}).get("capital")
+        if args:
+            try:
+                cap = float(args[0].replace(",", ""))
+                if cap <= 0:
+                    raise ValueError
+            except ValueError:
+                return "Usage: /swing [capital], e.g. /swing 500000"
         prices = {t: p["price"] for t, p in (getattr(self.engine, "live_px", None) or {}).items()}
-        return swing.format_status(swing.load_portfolio(), swing.load_record(), prices)
+        return swing.format_status(swing.load_portfolio(), swing.load_record(), prices, capital=cap)
 
     def cmd_movers(self, args):
         from .scanner import format_movers, load_saved

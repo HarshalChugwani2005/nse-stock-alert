@@ -44,7 +44,7 @@ DEFAULTS = {"enabled": True, "strategy": "momentum 12-1m", "hold_days": 20, "top
             "send_at": "16:00", "require_edge": True, "min_calendar_share": 0.6,
             "buffer_n": 20, "regime_filter": False, "below_ma_exposure": 0.5, "score": "raw",
             "universe_mode": "index", "turnover_top_n": 100, "turnover_window_days": 126,
-            "tax_rate": 0.20, "regime_mode": "rebalance"}
+            "tax_rate": 0.20, "regime_mode": "rebalance", "capital": None}
 BACKTEST_MAX_AGE_DAYS = 7
 
 
@@ -561,7 +561,23 @@ def format_closed(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
-def format_rebalance(port: dict, bt: dict, closed: list[dict] | None = None) -> str:
+def _share_plan(holdings: list[dict], capital: float, price_fn=None, exposure: float = 1.0) -> tuple[dict[str, int], float]:
+    """Equal-weight whole-share allocation for a given capital; returns ({ticker: qty}, cash_left)."""
+    if not holdings or capital <= 0:
+        return {}, float(capital or 0.0)
+    per_stock = float(capital) * float(exposure) / len(holdings)
+    shares: dict[str, int] = {}
+    spent = 0.0
+    for x in holdings:
+        px = float(price_fn(x) if price_fn else (x.get("ref_close") or 0))
+        qty = int(per_stock // px) if px > 0 else 0
+        shares[x["ticker"]] = qty
+        spent += qty * px
+    return shares, round(float(capital) - spent, 2)
+
+
+def format_rebalance(port: dict, bt: dict, closed: list[dict] | None = None,
+                     capital: float | None = None) -> str:
     s_name = html.escape(port["strategy"])
     lines = [f"📈 <b>Swing portfolio — {s_name}</b> (top {port['top_n']}, rebalanced every "
              f"{port['hold_days']} sessions)",
@@ -570,16 +586,22 @@ def format_rebalance(port: dict, bt: dict, closed: list[dict] | None = None) -> 
              f"{_d(port['next_signal'])}."]
     if not port.get("edge_ok", True):
         lines.append(f"⚠️ <b>No proven edge</b> ({html.escape(port.get('edge_why', ''))}). Paper only.")
-    if port.get("closing"):
-        lines.append(f"Changes: <b>sell</b> {', '.join(_short(t) for t in port['sold']) or 'none'} · "
-                     f"<b>buy</b> {', '.join(_short(t) for t in port['bought']) or 'none'} · "
-                     f"keep {len(port['kept'])}")
+    if port.get("closing") or port.get("kept") is not None:
+        sold_s = ", ".join(_short(t) for t in port.get("sold") or []) or "none"
+        bought_s = ", ".join(_short(t) for t in port.get("bought") or []) or "none"
+        kept_s = ", ".join(_short(t) for t in port.get("kept") or []) or "none"
+        lines.append(f"Changes: <b>sell</b> {sold_s} · <b>buy</b> {bought_s} · <b>keep</b> {kept_s}")
+    cap = float(capital) if capital and float(capital) > 0 else None
+    shares, cash_left = _share_plan(port["holdings"], cap, exposure=float(port.get("exposure", 1.0))) if cap else ({}, 0.0)
     mom = port["strategy"].startswith("momentum")
     for i, x in enumerate(port["holdings"], 1):
         score = f"{x['score'] * 100:+.0f}% (12-1m)" if port["strategy"] == "momentum 12-1m" else (
             f"{x['score'] * 100:+.0f}%" if mom else f"score {x['score']:.3f}")
         sector = f" · {html.escape(x['sector'])}" if x.get("sector") else ""
-        lines.append(f"{i}. <b>{_short(x['ticker'])}</b> {score} · ref ₹{x['ref_close']:,.2f}{sector}")
+        sh = f" · <b>{shares[x['ticker']]} sh</b> (₹{shares[x['ticker']] * x['ref_close']:,.0f})" if cap else ""
+        lines.append(f"{i}. <b>{_short(x['ticker'])}</b> {score} · ref ₹{x['ref_close']:,.2f}{sh}{sector}")
+    if cap:
+        lines.append(f"Capital ₹{cap:,.0f} · invested ₹{cap - cash_left:,.0f} · cash left ₹{cash_left:,.0f}")
     if closed:
         lines.append(format_closed(closed))
     lines.append(format_backtest(bt))
@@ -588,23 +610,33 @@ def format_rebalance(port: dict, bt: dict, closed: list[dict] | None = None) -> 
     return "\n".join(x for x in lines if x)
 
 
-def format_status(port: dict | None, record: pd.DataFrame, live_prices: dict | None = None) -> str:
+def format_status(port: dict | None, record: pd.DataFrame, live_prices: dict | None = None,
+                  capital: float | None = None) -> str:
     """/swing: current holdings with P&L since entry, plus the forward record."""
     if not port:
         return "No swing portfolio yet. The engine builds one after the close (16:00 IST) on a trading day."
     live_prices = live_prices or {}
+    cap = float(capital) if capital and float(capital) > 0 else None
+    shares, cash_left = (_share_plan(
+        port["holdings"], cap,
+        price_fn=lambda x: live_prices.get(x["ticker"]) or x.get("last") or x.get("ref_close") or 0,
+        exposure=float(port.get("exposure", 1.0)),
+    ) if cap else ({}, 0.0))
     lines = [f"📈 <b>Swing portfolio — {html.escape(port['strategy'])}</b> · held since "
              f"{_d(port['entry_session'])} · next rebalance after the close of {_d(port['next_signal'])}"]
     pnls = []
     for x in port["holdings"]:
         px = live_prices.get(x["ticker"]) or x.get("last")
+        sh = f" · <b>{shares[x['ticker']]} sh</b>" if cap else ""
         if x.get("entry") and px:
             p = (px / x["entry"] - 1) * 100
             pnls.append(p)
-            lines.append(f"{'🟢' if p >= 0 else '🔴'} {_short(x['ticker'])} ₹{x['entry']:,.2f} → ₹{px:,.2f} ({p:+.1f}%)")
+            lines.append(f"{'🟢' if p >= 0 else '🔴'} {_short(x['ticker'])} ₹{x['entry']:,.2f} → ₹{px:,.2f} ({p:+.1f}%){sh}")
         else:
             lines.append(f"⏳ {_short(x['ticker'])} buy at the open on {_d(port['entry_session'])} "
-                         f"(ref ₹{x['ref_close']:,.2f})")
+                         f"(ref ₹{x['ref_close']:,.2f}){sh}")
+    if cap:
+        lines.append(f"Capital ₹{cap:,.0f} · invested ₹{cap - cash_left:,.0f} · cash left ₹{cash_left:,.0f}")
     if pnls:
         lines.append(f"Average: <b>{np.mean(pnls):+.2f}%</b> before costs")
     if not record.empty:

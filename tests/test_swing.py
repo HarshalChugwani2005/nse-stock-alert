@@ -193,3 +193,15 @@ def test_regime_mode_daily_backtest(env):
     bt_day = swing.backtest({**cfg, "swing": {**cfg["swing"], "regime_filter": True, "regime_mode": "daily"}}, panel, mkt=mkt)
     assert bt_reb["calendars"] == bt_day["calendars"]
     assert "all" in bt_day and bt_day["all"]["net_pct_per_year"] != 0.0
+
+
+def test_format_rebalance_and_status_with_capital(env):
+    cfg, daily = env
+    d = DAYS[-30]
+    panel = swing.build(cfg, _upto(daily, d), None)
+    bt = swing.backtest(cfg, panel)
+    port = swing.rebalance(cfg, panel, _now(d.date()), bt)
+    msg = swing.format_rebalance(port, bt, capital=300000)
+    assert "sh</b>" in msg and "Capital ₹300,000" in msg and "cash left ₹" in msg and "<b>keep</b>" in msg
+    st = swing.format_status(port, swing.load_record(), capital=300000)
+    assert "sh</b>" in st and "Capital ₹300,000" in st

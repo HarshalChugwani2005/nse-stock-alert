@@ -618,7 +618,8 @@ class LiveEngine:
                 ok, why = swing.edge(bt, self.cfg)
                 if ok or not s["require_edge"]:
                     port = swing.rebalance(self.cfg, panel, now, bt)
-                    msg = swing.format_rebalance(port, bt, closed)
+                    msg = swing.format_rebalance(port, bt, closed,
+                                                 capital=(self.cfg.get("swing") or {}).get("capital"))
                     self.set_state("swing_block_notice", None)
                     log.info("Swing portfolio rebalanced: %s", [x["ticker"] for x in port["holdings"]])
                 elif self.get_state("swing_block_notice") != why:  # tell once, not every day

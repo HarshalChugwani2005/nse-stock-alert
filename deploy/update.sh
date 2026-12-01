@@ -57,6 +57,13 @@ fi
 
 # Preserve config.yaml across the transition if it was tracked in an older commit.
 cfg_backup=""
+restore_cfg() {
+  if [ -n "${cfg_backup:-}" ] && [ -f "$cfg_backup" ]; then
+    mv "$cfg_backup" config.yaml
+    cfg_backup=""
+  fi
+}
+trap restore_cfg EXIT
 if git ls-files --error-unmatch config.yaml >/dev/null 2>&1; then
   if ! git diff --quiet -- config.yaml; then
     cfg_backup=$(mktemp)
@@ -68,14 +75,12 @@ fi
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "Local changes to tracked files - commit or undo them first:"
   git status --short --untracked-files=no
-  [ -n "$cfg_backup" ] && mv "$cfg_backup" config.yaml
   exit 1
 fi
 
 git pull --ff-only
-if [ -n "$cfg_backup" ]; then
-  mv "$cfg_backup" config.yaml
-elif [ ! -f config.yaml ] && [ -f config.example.yaml ]; then
+restore_cfg
+if [ ! -f config.yaml ] && [ -f config.example.yaml ]; then
   cp config.example.yaml config.yaml
 fi
 after=$(git rev-parse --short HEAD)

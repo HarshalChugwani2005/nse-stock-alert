@@ -44,5 +44,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: bash -n deploy/setup.sh deploy/update.sh start.sh
 
+      - name: Lint (ruff)
+        run: python -m ruff check --select E9,F63,F7,F82,F401 .
+
       - name: Run tests
         run: python -m pytest -q

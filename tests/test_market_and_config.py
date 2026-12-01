@@ -74,3 +74,18 @@ def test_load_config_copies_example_when_missing(sandbox, monkeypatch):
     assert cfg_path.exists()
     assert cfg["watchlist"] == ["INFY.NS"]
     assert cfg["trading"]["max_open"] == 5
+
+
+def test_validate_config_catches_bad_values(sandbox):
+    import pytest
+
+    path = sandbox["dir"] / "config.yaml"
+    path.write_text(yaml.safe_dump({"watchlist": ["TCS.NS"], "trading": {"max_open": -1, "mode": "bogus"},
+                                    "reports": {"brief_at": "25:99"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid config.yaml"):
+        config.load_config(path)
+
+    with pytest.raises(ValueError, match="Invalid config.yaml"):
+        config.save_config({"watchlist": ["BAD TICKER"]}, path)
+
+    assert config.validate_config({"watchlist": ["TCS.NS"], "trading": {"start_after": 570}}) == []

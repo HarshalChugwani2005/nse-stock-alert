@@ -192,6 +192,81 @@ def _merge_defaults(cfg: dict, defaults: dict) -> dict:
     return cfg
 
 
+def _is_valid_hhmm(val) -> bool:
+    """True for 'HH:MM' strings (00:00..23:59) or YAML 1.1 base-60 ints (0..1439)."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return 0 <= val < 24 * 60
+    if isinstance(val, str) and re.fullmatch(r"\d{1,2}:\d{2}", val.strip()):
+        h, m = map(int, val.strip().split(":"))
+        return 0 <= h < 24 and 0 <= m < 60
+    return False
+
+
+def validate_config(cfg: dict) -> list[str]:
+    """Returns a list of validation error strings for cfg (empty list means valid)."""
+    if not isinstance(cfg, dict):
+        return ["config root must be a YAML mapping"]
+    errors: list[str] = []
+
+    wl = cfg.get("watchlist")
+    if wl is not None:
+        if not isinstance(wl, list) or any(not isinstance(s, str) or not s.strip() or " " in s.strip() for s in wl):
+            errors.append("watchlist must be a list of ticker strings without spaces (e.g. RELIANCE.NS)")
+
+    for sec, key, lo in (
+        ("history", "daily_years", 1),
+        ("history", "intraday_days", 1),
+        ("live", "poll_seconds", 1),
+        ("live", "alert_cooldown_minutes", 0),
+        ("data", "ltp_seconds", 1),
+        ("data", "bar_settle_seconds", 0),
+        ("data", "stream_tick_seconds", 1),
+        ("tracking", "cost_pct", 0),
+        ("trading", "max_open", 0),
+        ("trading", "max_same_side", 0),
+        ("trading", "max_trades_per_day", 0),
+        ("trading", "max_daily_loss_pct", 0),
+        ("trading", "max_stops_per_day", 0),
+        ("verdict", "min_score", 1),
+    ):
+        node = cfg.get(sec)
+        if isinstance(node, dict) and key in node and node[key] is not None:
+            v = node[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < lo:
+                errors.append(f"{sec}.{key} must be a number >= {lo} (got {v!r})")
+
+    for sec, key, allowed in (
+        ("scanner", "universe", {"nifty50", "nifty100", "nifty200", "nifty500"}),
+        ("training", "universe", {"nifty50", "nifty100", "nifty200", "nifty500", "watchlist"}),
+        ("trading", "mode", {"auto", "paper", "live"}),
+    ):
+        node = cfg.get(sec)
+        if isinstance(node, dict) and node.get(key) is not None:
+            v = str(node[key]).lower()
+            if v not in allowed:
+                errors.append(f"{sec}.{key} must be one of {sorted(allowed)} (got {node[key]!r})")
+
+    tf = ((cfg.get("signals") or {}).get("technical") or {}).get("timeframe")
+    if tf is not None and str(tf) not in {"5m", "15m", "30m", "1h"}:
+        errors.append(f"signals.technical.timeframe must be 5m/15m/30m/1h (got {tf!r})")
+
+    for sec, key in (
+        ("reports", "brief_at"),
+        ("reports", "eod_at"),
+        ("upstox", "login_reminder_at"),
+        ("trading", "start_after"),
+        ("trading", "no_new_after"),
+        ("trading", "square_off_at"),
+        ("verdict", "no_new_trades_after"),
+        ("swing", "send_at"),
+    ):
+        node = cfg.get(sec)
+        if isinstance(node, dict) and node.get(key) is not None and not _is_valid_hhmm(node[key]):
+            errors.append(f"{sec}.{key} must be 'HH:MM' (got {node[key]!r})")
+
+    return errors
+
+
 def load_config(path: str | Path | None = None) -> dict:
     path = Path(path) if path else CONFIG_FILE
     if path == CONFIG_FILE and not path.exists() and EXAMPLE_CONFIG_FILE.exists():
@@ -200,6 +275,9 @@ def load_config(path: str | Path | None = None) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
     _merge_defaults(cfg, DEFAULTS)
+    errors = validate_config(cfg)
+    if errors:
+        raise ValueError("Invalid config.yaml: " + "; ".join(errors))
 
     env = read_env_file()
     for (sec, k), name in SECRET_KEYS.items():
@@ -211,6 +289,9 @@ def load_config(path: str | Path | None = None) -> dict:
 
 def save_config(cfg: dict, path: str | Path | None = None) -> None:
     """Writes config.yaml without secrets; tokens/keys go to .env."""
+    errors = validate_config(cfg)
+    if errors:
+        raise ValueError("Invalid config.yaml: " + "; ".join(errors))
     path = Path(path) if path else CONFIG_FILE
     secrets = {name: str((cfg.get(sec) or {}).get(k) or "") for (sec, k), name in SECRET_KEYS.items()}
     # Only persist secrets that didn't come from real environment variables.

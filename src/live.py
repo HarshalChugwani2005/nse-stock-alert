@@ -656,7 +656,11 @@ class LiveEngine:
             self._cfg_mtime = m
         elif m != self._cfg_mtime:
             self._cfg_mtime = m
-            self.cfg = load_config()
+            try:
+                self.cfg = load_config()
+            except Exception as e:
+                log.error("Ignoring invalid config.yaml: %s", e)
+                return
             self.alerts.cfg = self.cfg
             if (self.cfg.get("scanner") or {}).get("universe") != self.scanner.name:
                 self.scanner._day = None  # new universe: reload list + baseline at the next scan

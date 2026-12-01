@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from src import logsafe
 from src import model as mdl
 from src import verdict as vd
 from src.alerts import ALERT_LOG
@@ -21,6 +22,7 @@ from src.features import intraday_features
 from src.indicators import add_all
 from src.market import is_market_open, market_status, next_open, now_ist
 
+logsafe.install()
 st.set_page_config(page_title="NSE Stock Alert", page_icon="📈", layout="wide")
 cfg = load_config()
 WL = cfg["watchlist"]

@@ -58,6 +58,7 @@ def launch_dashboard(open_browser: bool = True):
     if os.name == "nt" and sys.stdout is None:
         kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW when started hidden
     return subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(here / "dashboard.py"),
+                             "--server.address", "127.0.0.1",
                              "--server.headless", "false" if open_browser else "true",
                              "--browser.gatherUsageStats", "false"],
                             cwd=here, env=env, **kw)

@@ -230,9 +230,13 @@ def stats(df: pd.DataFrame | None = None, last_sessions: int | None = None) -> d
         keep = sorted(df["session"].unique())[-last_sessions:]
         df = df[df["session"].isin(keep)]
     net = df["net_pct"].astype(float)
+    daily = df.assign(net_pct=net).groupby("session")["net_pct"].mean()
+    s_mean = float(daily.mean())
+    s_se = float(daily.std(ddof=1) / np.sqrt(len(daily))) if len(daily) > 1 else 0.0
     out = {"trades": int(len(df)), "sessions": int(df["session"].nunique()),
            "avg_net_pct": float(net.mean()), "win_rate": float((net > 0).mean()),
-           "sum_net_pct": float(net.sum()), "first": str(df["session"].min()), "last": str(df["session"].max()),
+           "sum_net_pct": float(net.sum()), "session_mean_pct": s_mean, "session_se_pct": s_se,
+           "first": str(df["session"].min()), "last": str(df["session"].max()),
            "by_side": {}, "by_reason": {}}
     for side, g in df.groupby("side"):
         out["by_side"][side] = {"trades": int(len(g)), "avg_net_pct": float(g["net_pct"].mean()),
@@ -242,8 +246,9 @@ def stats(df: pd.DataFrame | None = None, last_sessions: int | None = None) -> d
     return out
 
 
-def proven(st: dict, s: dict) -> tuple[bool, str]:
-    """Has the forward record earned the LIVE label?"""
+def proven(st: dict, s: dict, z: float = 1.64) -> tuple[bool, str]:
+    """Has the forward record earned the LIVE label? Requires enough sessions/trades,
+    mean >= live_min_avg_net_pct, and lower one-sided 95% bound of per-session mean > 0."""
     n, days = st.get("trades", 0), st.get("sessions", 0)
     need_d, need_n = int(s["live_min_sessions"]), int(s["live_min_trades"])
     if days < need_d or n < need_n:
@@ -251,7 +256,12 @@ def proven(st: dict, s: dict) -> tuple[bool, str]:
     avg = st["avg_net_pct"]
     if avg < float(s["live_min_avg_net_pct"]):
         return False, f"forward record {avg:+.3f}% per trade after costs (needs ≥ {float(s['live_min_avg_net_pct']):+.2f}%)"
-    return True, f"forward record {avg:+.3f}% per trade over {n} trades, {days} sessions"
+    s_mean = float(st.get("session_mean_pct", avg))
+    s_se = float(st.get("session_se_pct", 0.0))
+    lcb = s_mean - float(z) * s_se
+    if np.isnan(lcb) or lcb <= 0:
+        return False, f"not statistically significant (95% LCB {lcb:+.3f}% <= 0)"
+    return True, f"forward record {avg:+.3f}% per trade (95% LCB {lcb:+.3f}%) over {n} trades, {days} sessions"
 
 
 def mode_label(cfg: dict) -> tuple[str, str]:

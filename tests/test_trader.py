@@ -137,6 +137,20 @@ def test_paper_label_until_proven(tsand):
     assert trader.mode_label(CFG)[0] == "PAPER"  # record turned negative: back to paper
 
 
+def test_proven_rejects_noisy_positive_mean(tsand):
+    # Positive mean (+0.10%), 22 sessions, 44 trades, but high day-to-day variance -> 95% LCB <= 0 -> PAPER
+    rows = []
+    for d in range(1, 23):
+        val = 1.1 if d % 2 == 0 else -0.9  # mean +0.10%, std ~1.02% -> SE ~0.22% -> LCB < 0
+        for k in range(2):
+            rows.append({"session": f"2026-10-{d:02d}", "ticker": "A.NS", "side": "long",
+                         "entry_time": f"2026-10-{d:02d}T10:0{k}", "net_pct": val})
+    trader.append_record(rows)
+    ok, why = trader.proven(trader.stats(), trader.settings(CFG))
+    assert not ok and "statistically significant" in why
+    assert trader.mode_label(CFG)[0] == "PAPER"
+
+
 def test_vectorised_verdict_matches_decide():
     rng = np.random.default_rng(0)
     n = 300

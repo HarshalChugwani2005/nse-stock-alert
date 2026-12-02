@@ -39,7 +39,6 @@ data/backtest_intraday.json so a rule change can be compared with the run before
 from __future__ import annotations
 
 import html
-import json
 import logging
 from datetime import datetime
 from datetime import time as dtime

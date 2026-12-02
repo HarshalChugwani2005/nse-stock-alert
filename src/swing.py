@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import csv
 import html
-import json
 import logging
 from datetime import date, datetime, timedelta
 
